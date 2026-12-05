@@ -1,6 +1,6 @@
 # Institor: books and solvency rules
 
-First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were then revised four times that day, each time after an independent stress test found a way around them; `git log docs/SPEC.md` shows every revision. From commit bb97837 on, the sha256 of each committed revision is posted to the parent's ledger (0.0.10977951), so its time is fixed by Hedera consensus rather than by commit timestamps. The first anchor (sequence 1) hashed bb97837 without its trailing newline and does not match it; later anchors hash the exact bytes, which `git show <commit>:docs/SPEC.md | shasum -a 256` reproduces.
+First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were then revised four times that day: once after measuring real mainnet accounts showed the first hub test was wrong, then after each of three independent stress tests found a way around them. `git log docs/SPEC.md` shows every revision. From commit bb97837 on, the sha256 of each committed revision is posted to the parent's ledger (0.0.10977951), so its time is fixed by Hedera consensus rather than by commit timestamps. The first anchor (sequence 1) hashed bb97837 without its trailing newline and does not match it; later anchors hash the exact bytes, which `git show <commit>:docs/SPEC.md | shasum -a 256` reproduces.
 
 ## Fleet
 
