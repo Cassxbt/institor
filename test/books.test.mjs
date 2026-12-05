@@ -129,3 +129,20 @@ test('a related payer cannot launder its payment through a decoy in the same tra
   const { rows } = buildBooks({ ...base, txs: [decoy], ledger: [{ ...saleEntry, payer: '0.0.5555555' }] })
   assert.deepEqual(rows.map(r => [r.kind, r.counterparty, r.amount]), [['intercompany', '0.0.10977535', 50_000_000n]])
 })
+
+test('a matching sale from a payer whose funding cannot be verified is not revenue', () => {
+  const { rows, totals } = buildBooks({ ...base, txs: [sale()], ledger: [saleEntry], isUnverified: a => a === '0.0.5555555' })
+  assert.deepEqual(rows.map(r => r.kind), ['unverified'])
+  assert.equal(totals.revenueUsd, 0)
+  assert.ok(totals.unverifiedUsd > 0)
+})
+
+test('outbound payments split pro rata even when a related account also receives', () => {
+  const pay = {
+    consensus_timestamp: '1796470100.000000001', name: 'CRYPTOTRANSFER', result: 'SUCCESS',
+    transaction_id: `${CENSOR}-1796470090-000000001`, charged_tx_fee: 0,
+    transfers: [{ account: CENSOR, amount: -10_000_000 }, { account: '0.0.10977549', amount: 5_000_000 }, { account: '0.0.7777777', amount: 5_000_000 }],
+    token_transfers: [],
+  }
+  assert.deepEqual(buildBooks({ ...base, txs: [pay] }).rows.map(r => [r.kind, r.counterparty, r.amount]), [['intercompany', '0.0.10977549', -5_000_000n], ['cost', '0.0.7777777', -5_000_000n]])
+})

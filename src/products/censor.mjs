@@ -1,21 +1,10 @@
 import { buildBooks, usdPerHbar } from '../books/books.mjs'
+import { mapLimit } from '../util.mjs'
 
 const DUST_TINYBARS = 1000n
 export const MAX_TRACED = 25
 const CONCURRENCY = 8
 const NOT_PAYERS = new Set(['unknown', 'staking reward'])
-
-async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length)
-  let next = 0
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next++
-      out[i] = await fn(items[i])
-    }
-  }))
-  return out
-}
 
 // Who has been paying this account, and is any of it the account's own money coming back?
 export async function check(account, { get, lineage, window = 100 }) {
@@ -41,7 +30,7 @@ export async function check(account, { get, lineage, window = 100 }) {
 
   const out = ranked.map((p, i) => {
     const t = traced[i]
-    const verdict = !t ? 'not traced' : t.related ? (t.via === account ? 'self' : 'related') : 'external'
+    const verdict = !t ? 'not traced' : t.related ? (t.via === account ? 'self' : 'related') : t.unverifiable ? 'unverified' : 'external'
     const dust = [...p.assets].every(a => a === 'HBAR') && p.smallest < DUST_TINYBARS
     return { payer: p.payer, verdict, dust, payments: p.payments, usd: round(p.usd), assets: [...p.assets], via: t?.via, path: t?.path, hubsSkipped: t?.hubs }
   })
@@ -57,9 +46,10 @@ export async function check(account, { get, lineage, window = 100 }) {
     externalUsd: external,
     relatedUsd: usd(p => p.verdict === 'self' || p.verdict === 'related'),
     notTracedUsd: usd(p => p.verdict === 'not traced'),
+    unverifiedUsd: usd(p => p.verdict === 'unverified'),
     externalShare: total ? round(external / total) : null,
     payers: out,
-    method: `Hedera mirror node only. Roots are the account and its direct non-hub funders. Each of the top ${MAX_TRACED} payers is traced two hops through every account that funded it; hubs (25+ accounts created or 10+ accounts paid) are not walked through. Dust under 1000 tinybars is flagged and excluded from the external total.`,
+    method: `Hedera mirror node only. Roots are the account, its creator and its first funder, unless they are hubs. Each of the top ${MAX_TRACED} payers is traced through the accounts that funded it before it first acted, two hops deep; hubs (25+ accounts created or 10+ accounts paid) are not walked through, and a payer whose funding cannot be read is unverified. Dust under 1000 tinybars is flagged and excluded from the external total.`,
   }
 }
 

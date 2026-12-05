@@ -14,6 +14,13 @@ export const ens = {
 
 // Wallets the builder used to fund the fleet, pinned rather than derived so no lineage rule can drop them:
 // the HashPack account that seeded the parent on Hedera, and the wallet that sent the parent USDC on Base.
+// Public addresses of the fleet, so the verifier runs from a clone without any keys.
+export const fleetEvm = {
+  parent: '0xba9471bd0ead852afd9c573f656645df24c1f46a',
+  'agent-a': '0xb4a6d6d913f7aed77b1810478f860adcdfece3be',
+  'agent-b': '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+}
+
 export const builderWallets = { hedera: ['0.0.10977535'], evm: ['0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9'] }
 
 // First Base block that can hold fleet activity (the agents were funded at 66402422).

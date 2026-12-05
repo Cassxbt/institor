@@ -1,7 +1,8 @@
 import { createPublicClient, http } from 'viem'
 import { sepolia } from 'viem/chains'
-import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet } from '../config.mjs'
-import { accounts, evmAddress, mirrorOrNull as get } from '../hedera.mjs'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm } from '../config.mjs'
+import { accounts, mirrorOrNull as get } from '../hedera.mjs'
+import { mapLimit } from '../util.mjs'
 import { read } from '../ledger.mjs'
 import { ownedAccounts } from '../ens/read.mjs'
 import { buildBooks, usdPerHbar } from './books.mjs'
@@ -9,10 +10,11 @@ import { baseRows, usdcTransfers } from './base.mjs'
 import { createLineage } from './lineage.mjs'
 
 const isSystem = id => Number(id.split('.')[2]) <= 1000
-const FLEET_ROLES = [fleet.parent.key, ...fleet.agents.map(a => a.key)]
+const DUST_TINYBARS = 1000
+const TRACE_CONCURRENCY = 8
 
 export const pinnedRoots = () => new Set([...Object.values(accounts), ...builderWallets.hedera])
-export const pinnedEvm = () => new Set([...FLEET_ROLES.map(r => evmAddress(r).toLowerCase()), ...builderWallets.evm])
+export const pinnedEvm = () => new Set([...Object.values(fleetEvm), ...builderWallets.evm])
 
 // An agent's scope is whatever its ENS name lists under accounts[295] and accounts[8453] with a
 // consent proof that verifies. Hedera entries are EVM aliases, resolved to account ids on the mirror.
@@ -66,12 +68,22 @@ export async function booksOf(label) {
   for (const account of scope.hedera) {
     const txs = await transactionsOf(account)
     const rates = new Map(await Promise.all(txs.map(async t => [t.consensus_timestamp, await rate(t.consensus_timestamp)])))
-    const counterparties = new Set()
+    // Senders of nothing but dust cannot be revenue, so they are not traced: a spam flood costs nothing.
+    const largest = new Map()
     for (const t of txs)
       for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
-        if (!isSystem(e.account) && !scope.hedera.includes(e.account)) counterparties.add(e.account)
-    await Promise.all([...counterparties].map(async a => (traces[a] = await lineage.trace(a, roots))))
-    const books = buildBooks({ agent: account, txs, ledger, isRelated: a => Boolean(traces[a]?.related), rateAt: ts => rates.get(ts) })
+        if (!isSystem(e.account) && !scope.hedera.includes(e.account))
+          largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? DUST_TINYBARS : Math.abs(e.amount)))
+    const toTrace = [...largest].filter(([, v]) => v >= DUST_TINYBARS).map(([a]) => a)
+    await mapLimit(toTrace, TRACE_CONCURRENCY, async a => (traces[a] = await lineage.trace(a, roots)))
+    const books = buildBooks({
+      agent: account,
+      txs,
+      ledger,
+      isRelated: a => Boolean(traces[a]?.related),
+      isUnverified: a => Boolean(traces[a]?.unverifiable),
+      rateAt: ts => rates.get(ts),
+    })
     rows.push(...books.rows.map(r => ({ ...r, chain: 'hedera:mainnet', account })))
     malformed.push(...books.malformed)
   }
@@ -99,6 +111,7 @@ export async function booksOf(label) {
       intercompanyInUsd: sum(r => r.kind === 'intercompany' && r.amount > 0n),
       intercompanyOutUsd: 0 - sum(r => r.kind === 'intercompany' && r.amount < 0n),
       unmatchedUsd: sum(r => r.kind === 'unmatched'),
+      unverifiedUsd: sum(r => r.kind === 'unverified'),
     },
   }
 }

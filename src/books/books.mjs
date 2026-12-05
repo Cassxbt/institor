@@ -62,7 +62,7 @@ function allocate(mine, counterparties, residualParty, isRelated) {
   return out
 }
 
-export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
+export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () => false, rateAt }) {
   const sales = new Map()
   const malformed = []
   for (const e of ledger.filter(e => e.type === 'sale' && !String(e.chain ?? '').startsWith('eip155'))) {
@@ -95,14 +95,15 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
       const { mine, counterparties } = movements(leg.entries, agent, payer, leg.fee)
       if (mine === 0n) continue
       const residualParty = leg.entries.some(t => t.account === '0.0.800' && t.amount < 0) ? 'staking reward' : 'unknown'
-      for (const [counterparty, amount] of allocate(mine, counterparties, residualParty, isRelated)) {
+      // Related-first only matters for money coming in; outgoing value is split pro rata.
+      for (const [counterparty, amount] of allocate(mine, counterparties, residualParty, mine > 0n ? isRelated : () => false)) {
         const note = leg.unpriced ? 'unpriced token' : undefined
         if (amount > 0n) {
           const key = normalizeTxId(tx.transaction_id)
           const sale = sales.get(key)
           const matched = !isRelated(counterparty) && sale?.payer === counterparty
           if (matched) sales.delete(key)
-          const kind = isRelated(counterparty) ? 'intercompany' : matched ? 'revenue' : 'unmatched'
+          const kind = isRelated(counterparty) ? 'intercompany' : matched ? (isUnverified(counterparty) ? 'unverified' : 'revenue') : 'unmatched'
           row(kind, counterparty, leg.asset, amount, leg.usd(amount), note)
         } else {
           row(isRelated(counterparty) ? 'intercompany' : 'cost', counterparty, leg.asset, amount, leg.usd(amount), note)
@@ -124,6 +125,7 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
       intercompanyInUsd: sum(r => r.kind === 'intercompany' && r.amount > 0n),
       intercompanyOutUsd: 0 - sum(r => r.kind === 'intercompany' && r.amount < 0n),
       unmatchedUsd: sum(r => r.kind === 'unmatched'),
+      unverifiedUsd: sum(r => r.kind === 'unverified'),
     },
   }
 }
