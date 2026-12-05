@@ -19,3 +19,7 @@ test('an unusable oracle answer is never treated as agreement', () => {
   assert.equal(assess({ poolUsd: 0.04845, oracle: { ...fresh, answer: 0 }, now: 1100 }).verdict, 'oracle invalid')
   assert.equal(assess({ poolUsd: 0.04845, oracle: { ...fresh, updatedAt: 2000 }, now: 1100 }).verdict, 'oracle invalid')
 })
+
+test('a pool price that cannot be computed is never agreement', () => {
+  for (const poolUsd of [NaN, 0, -1, Infinity]) assert.equal(assess({ poolUsd, oracle: fresh, now: 1100 }).verdict, 'pool invalid')
+})

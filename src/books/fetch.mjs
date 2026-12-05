@@ -1,6 +1,6 @@
 import { createPublicClient, http } from 'viem'
 import { sepolia } from 'viem/chains'
-import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm } from '../config.mjs'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, usdc } from '../config.mjs'
 import { accounts, mirrorOrNull as get } from '../hedera.mjs'
 import { mapLimit } from '../util.mjs'
 import { read } from '../ledger.mjs'
@@ -68,12 +68,13 @@ export async function booksOf(label) {
   for (const account of scope.hedera) {
     const txs = await transactionsOf(account)
     const rates = new Map(await Promise.all(txs.map(async t => [t.consensus_timestamp, await rate(t.consensus_timestamp)])))
-    // Senders of nothing but dust cannot be revenue, so they are not traced: a spam flood costs nothing.
+    // Senders of nothing but dust or unpriced tokens cannot be revenue, so they are not traced: a spam
+    // flood or a token airdrop costs nothing.
     const largest = new Map()
     for (const t of txs)
       for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
         if (!isSystem(e.account) && !scope.hedera.includes(e.account))
-          largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? DUST_TINYBARS : Math.abs(e.amount)))
+          largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? (e.token_id === usdc.hederaId && Math.abs(e.amount) >= 1000 ? DUST_TINYBARS : 0) : Math.abs(e.amount)))
     const toTrace = [...largest].filter(([, v]) => v >= DUST_TINYBARS).map(([a]) => a)
     await mapLimit(toTrace, TRACE_CONCURRENCY, async a => (traces[a] = await lineage.trace(a, roots)))
     const books = buildBooks({

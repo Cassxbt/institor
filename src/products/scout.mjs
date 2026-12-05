@@ -1,5 +1,6 @@
 // Scout's product: does Hedera's main HBAR/USDC pool agree with the Chainlink HBAR/USD feed, and is the
-// feed fresh? Both are read on-chain through Hedera's JSON-RPC relay, so anyone can repeat the reading.
+// feed fresh? Both are read on-chain through Hedera's JSON-RPC relay at the latest block; the block number
+// is recorded at read time so the reading can be checked against history.
 import { createPublicClient, http, parseAbi } from 'viem'
 
 export const HEDERA_RPC = process.env.HEDERA_RPC ?? 'https://mainnet.hashio.io/api'
@@ -21,6 +22,7 @@ export function poolPriceUsd(sqrtPriceX96, decimals0, decimals1) {
 }
 
 export function assess({ poolUsd, oracle, now }) {
+  if (!(Number.isFinite(poolUsd) && poolUsd > 0)) return { verdict: 'pool invalid' }
   if (!(oracle.answer > 0) || !oracle.updatedAt || oracle.updatedAt > now) return { verdict: 'oracle invalid' }
   const ageSeconds = now - oracle.updatedAt
   const divergenceBps = ((poolUsd - oracle.answer) / oracle.answer) * 10_000

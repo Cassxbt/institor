@@ -37,3 +37,15 @@ test('seed capital is everything the parent sent before the agent first paid for
   assert.equal(v.status, 'solvent')
   assert.ok(Math.abs(v.seedUsd - 0.68) < 1e-12)
 })
+
+test('seed capital counts each chain up to the agent’s first spend on that chain', () => {
+  const hbarSeed = { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT, amount: 1_500_000_000n, usd: 0.68, tx: 'h-seed', time: '1' }
+  const hederaFee = { chain: 'hedera:mainnet', kind: 'cost', counterparty: 'network fee', amount: -44_000_000n, usd: -0.02, tx: '0.0.10977857-2-0', time: '2' }
+  const usdcSeed = { chain: 'eip155:8453', kind: 'intercompany', counterparty: '0xba9471bd0ead852afd9c573f656645df24c1f46a', amount: 900_000n, usd: 0.9, tx: 'b-seed', time: '3' }
+  const inference = { chain: 'eip155:8453', kind: 'cost', counterparty: '0xe903', amount: -2000n, usd: -0.002, tx: 'b-cost', time: '4' }
+  const lateUsdc = { ...usdcSeed, usd: 0.5, tx: 'b-late', time: '5' }
+  const v = evaluate({ rows: [hbarSeed, hederaFee, usdcSeed, inference, lateUsdc], totals: { netUsd: -0.1 } }, PARENT, '0.0.10977857', '0xba9471bd0ead852afd9c573f656645df24c1f46a')
+  assert.ok(Math.abs(v.seedUsd - 1.58) < 1e-12)
+  assert.deepEqual(v.seedTxs, ['h-seed', 'b-seed'])
+  assert.equal(v.status, 'solvent')
+})

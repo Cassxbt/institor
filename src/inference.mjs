@@ -20,6 +20,7 @@ export async function ask(agent, prompt, { maxTokens = 160 } = {}) {
   })
   const res = await pay(ENDPOINT, {
     method: 'POST',
+    signal: AbortSignal.timeout(20_000),
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }),
   })

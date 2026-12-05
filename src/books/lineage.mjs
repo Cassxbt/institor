@@ -13,6 +13,8 @@ export const HUB_RECIPIENTS = 10
 export const DUST_TINYBARS = 1000
 const MAX_EXPANDED = 5
 const MAX_PAGES = 5
+// The mirror steps through history in 60-day windows; 48 covers all of Hedera mainnet since 2019.
+const MAX_FETCHES = 48
 const TTL_MS = 30 * 60 * 1000
 const MEMO_LIMIT = 20_000
 
@@ -44,6 +46,15 @@ function inboundValue(tx, to) {
   return out
 }
 
+// The account has acted once it pays for a transaction, or once value leaves it (x402 payments are
+// submitted by the facilitator, so an x402-only account may never pay a fee itself).
+function acted(tx, id, createdAt) {
+  if (tx.consensus_timestamp === createdAt) return false
+  if (payerOf(tx) === id) return true
+  if (tx.result !== 'SUCCESS') return false
+  return [...(tx.transfers ?? []), ...(tx.token_transfers ?? [])].some(t => t.account === id && t.amount < 0)
+}
+
 export function createLineage(get) {
   const memo = new Map()
   const once = (key, fn) => {
@@ -70,16 +81,20 @@ export function createLineage(get) {
     const value = new Map()
     let firstFunder = null
     let complete = false
+    // The mirror pages history in time windows, so pages can be empty; only pages with transactions
+    // count toward the budget.
     let path = `/transactions?account.id=${id}&order=asc&limit=100&timestamp=gte:${account.created_timestamp}`
-    for (let page = 0; page < MAX_PAGES && path && !complete; page++) {
+    for (let pages = 0, fetches = 0; pages < MAX_PAGES && fetches < MAX_FETCHES && path && !complete; fetches++) {
       const data = await get(path)
-      for (const tx of data?.transactions ?? []) {
+      const txs = data?.transactions ?? []
+      if (txs.length) pages++
+      for (const tx of txs) {
         if (tx.result === 'SUCCESS')
           for (const [sender, usd] of inboundValue(tx, id)) {
             firstFunder ??= sender
             value.set(sender, (value.get(sender) ?? 0) + usd)
           }
-        if (payerOf(tx) === id && tx.consensus_timestamp !== account.created_timestamp) {
+        if (acted(tx, id, account.created_timestamp)) {
           complete = true
           break
         }
@@ -87,6 +102,8 @@ export function createLineage(get) {
       path = data?.links?.next?.replace('/api/v1', '') ?? null
       if (!path) complete = true
     }
+    // A contract never pays for a transaction itself; it is judged by its creator and what it received.
+    if (!complete && (await get(`/contracts/${id}`))) complete = true
 
     const ranked = [...value].sort((a, b) => b[1] - a[1]).map(([s]) => s).filter(s => s !== id && s !== creator)
     const all = [...new Set([creator, ...ranked].filter(Boolean))]

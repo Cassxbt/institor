@@ -6,8 +6,17 @@ import deployment from '../deployments/hedera.json' with { type: 'json' }
 const { ledgers } = deployment
 export const ledgerOf = label => ledgers[label]
 
+// Writes from one account go out one at a time, in order: a sale and its inference cost never race,
+// and a slow consensus round (writes take up to ~13 s) cannot reorder them.
+const queues = new Map()
+export function append(agent, entry) {
+  const run = (queues.get(agent.label) ?? Promise.resolve()).then(() => submit(agent, entry))
+  queues.set(agent.label, run.catch(() => {}))
+  return run
+}
+
 // HCS caps a message at 1024 bytes; entries are kept well under that so none is ever chunked.
-export async function append(agent, entry) {
+async function submit(agent, entry) {
   const message = JSON.stringify({ v: 1, ...entry })
   if (Buffer.byteLength(message) > 1000) throw new Error(`ledger entry too large (${Buffer.byteLength(message)} bytes)`)
   const c = client(agent.key)

@@ -31,6 +31,7 @@ export const chains = { sepolia: 11155111, base: 8453, hedera: 295 }
 export const usdc = {
   base: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
   hedera: '0x000000000000000000000000000000000006f89a',
+  hederaId: '0.0.456858',
 }
 
 export const fleet = {

@@ -22,7 +22,8 @@ const ACCOUNT_ID = /^0\.0\.[1-9]\d{0,9}$/
 const MINUTE = 60 * 1000
 
 const lineage = createLineage(get)
-const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 3000, retryCount: 1 }) })
+const NOTE_TIMEOUT_MS = 25_000
 
 // Small TTL caches, so repeat or unpaid requests cannot turn into unbounded upstream traffic.
 function ttlCache(ms, limit) {
@@ -39,7 +40,7 @@ function ttlCache(ms, limit) {
 const reports = ttlCache(10 * MINUTE, 500)
 const reads = ttlCache(MINUTE / 2, 1)
 const exists = ttlCache(10 * MINUTE, 5000)
-const statuses = ttlCache(5 * MINUTE, 10)
+const statuses = ttlCache(MINUTE, 10)
 
 const agentOf = s => fleet.agents.find(a => a.key === s.agent)
 const ensName = agent => `${agent.label}.${fleet.parent.name}`
@@ -59,7 +60,7 @@ async function appendWithRetry(agent, entry, attempts = 3) {
 // still ships without a note and says why: the agent throttles its own spending, it does not stop selling.
 async function note(agent, prompt) {
   try {
-    const r = await ask(agent, prompt)
+    const r = await Promise.race([ask(agent, prompt), new Promise((_, reject) => setTimeout(() => reject(new Error('inference timed out')), NOTE_TIMEOUT_MS))])
     waitUntil(appendWithRetry(agent, r.cost))
     return { text: r.text, paidBy: ensName(agent), cost: { usdc: Number(r.cost.amount) / 1e6, tx: r.cost.tx, chain: r.cost.chain } }
   } catch (e) {
@@ -134,7 +135,9 @@ const routes = Object.fromEntries(
   Object.entries(services).map(([path, s]) => [
     `GET ${path}`,
     {
-      accepts: { scheme: 'exact', network: NETWORK, payTo: accounts[s.agent], price: { amount: s.tinybars, asset: '0.0.0' } },
+      // Upfront: the payment settles before the handler runs, so no work or inference is bought for a
+      // payment that never settles (a replayed or drained payload).
+      accepts: { scheme: 'exact', network: NETWORK, payTo: accounts[s.agent], price: { amount: s.tinybars, asset: '0.0.0' }, extra: { paymentFlow: 'upfront' } },
       description: s.description,
       mimeType: 'application/json',
     },

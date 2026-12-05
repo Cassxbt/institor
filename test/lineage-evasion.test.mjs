@@ -16,9 +16,15 @@ function fakeMirror(world) {
       const id = Object.keys(world).find(k => num(k) === Number(m[1]))
       return { transactions: [{ transaction_id: `${world[id].creator}-1-1`, consensus_timestamp: `${m[1]}.000000000` }] }
     }
+    m = /^\/contracts\/([\d.]+)$/.exec(path)
+    if (m) return world[m[1]]?.contract ? { contract_id: m[1] } : null
     m = /^\/transactions\?account\.id=([\d.]+)&order=asc.*?(?:&page=(\d+))?$/.exec(path)
     if (m) {
-      const id = m[1], w = world[id], txs = [], page = Number(m[2] ?? 1)
+      const id = m[1], w = world[id], txs = []
+      let page = Number(m[2] ?? 1)
+      const empties = w.emptyPages ?? 0
+      if (page <= empties) return { transactions: [], links: { next: `/api/v1/transactions?account.id=${id}&order=asc&limit=100&page=${page + 1}` } }
+      page -= empties
       const leg = (sender, amount, token) => token
         ? { transfers: [], token_transfers: [{ token_id: token, account: sender, amount: -amount }, { token_id: token, account: id, amount }] }
         : { transfers: [{ account: sender, amount: -amount }, { account: id, amount }], token_transfers: [] }
@@ -27,9 +33,10 @@ function fakeMirror(world) {
       for (const [s, a, tok] of w.inbound ?? []) add(s, leg(s, a, tok))
       if (w.coSigned) add(id, { charged_tx_fee: 5, transfers: [{ account: id, amount: -5 + w.coSigned[1] }, { account: w.coSigned[0], amount: -w.coSigned[1] }, { account: '0.0.98', amount: 5 }], token_transfers: [] })
       if (w.acts) add(id, { charged_tx_fee: 5, transfers: [{ account: id, amount: -5 }, { account: '0.0.98', amount: 5 }], token_transfers: [] })
+      if (w.paysViaFacilitator) add('0.0.10571514', { charged_tx_fee: 5, transfers: [{ account: '0.0.10571514', amount: -5 }, { account: '0.0.98', amount: 5 }, { account: id, amount: -H }, { account: '0.0.8888', amount: H }], token_transfers: [] })
       for (const [s, a] of w.later ?? []) add(s, leg(s, a))
       const slice = txs.slice((page - 1) * 100, page * 100)
-      const next = txs.length > page * 100 ? `/api/v1/transactions?account.id=${id}&order=asc&limit=100&page=${page + 1}` : null
+      const next = txs.length > page * 100 ? `/api/v1/transactions?account.id=${id}&order=asc&limit=100&page=${page + 1 + empties}` : null
       return { transactions: slice, links: { next } }
     }
     m = /^\/transactions\?account\.id=([\d.]+)&limit=100$/.exec(path)
@@ -61,6 +68,11 @@ w['0.0.9700'] = { creator: BUILDER, inbound: [[BUILDER, 15 * H]], later: [['0.0.
 w['0.0.9710'] = { creator: '0.0.29000', inbound: [['0.0.29000', H]], acts: true }
 w['0.0.9711'] = { creator: '0.0.29000', inbound: [['0.0.29000', H]], acts: true }
 
+w['0.0.9800'] = { creator: '0.0.29000', emptyPages: 8, inbound: [[BUILDER, 10 * H]], acts: true } // dormant for a long time, then funded
+w['0.0.9810'] = { creator: '0.0.29000', inbound: [['0.0.29000', 10 * H]], paysViaFacilitator: true, later: [[BUILDER, 50 * H]] } // x402-only payer
+w['0.0.9820'] = { creator: '0.0.9821', contract: true, inbound: Array.from({ length: 600 }, (_, i) => [`0.0.7${String(i).padStart(4, '0')}`, 2000]) } // a busy contract
+w['0.0.9821'] = { creator: '0.0.2', paysMany: true }
+
 const roots = new Set([BUILDER])
 const lineage = () => createLineage(fakeMirror(w))
 
@@ -82,4 +94,20 @@ test('a seller that never pays a fee itself does not make its customers roots', 
   const r = await l.rootsFor('0.0.9700')
   assert.deepEqual([...r].sort(), [BUILDER, '0.0.9700'])
   assert.equal((await l.trace('0.0.9710', r)).related, false)
+})
+
+test('empty history pages do not use up the page budget', async () => {
+  assert.equal((await lineage().trace('0.0.9800', roots)).related, true)
+})
+
+test('an x402-only payer’s window ends at its first outgoing payment, so later builder money is not funding', async () => {
+  const f = await lineage().fundingOf('0.0.9810')
+  assert.equal(f.complete, true)
+  assert.deepEqual(f.all, ['0.0.29000'])
+})
+
+test('a contract is judged by its creator, not left unverified', async () => {
+  const t = await lineage().trace('0.0.9820', roots)
+  assert.equal(t.related, false)
+  assert.equal(t.unverifiable, undefined)
 })

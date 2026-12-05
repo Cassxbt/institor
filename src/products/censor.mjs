@@ -16,13 +16,16 @@ export async function check(account, { get, lineage, window = 100 }) {
   const transactions = page?.transactions ?? []
   const { rows } = buildBooks({ agent: account, txs: transactions, ledger: [], isRelated: id => roots.has(id), rateAt: () => rate })
 
+  // Dust is judged per payment: a payer's dust is set aside, its real payments still count.
   const payers = new Map()
   for (const r of rows.filter(r => r.amount > 0n && !NOT_PAYERS.has(r.counterparty))) {
-    const p = payers.get(r.counterparty) ?? { payer: r.counterparty, payments: 0, usd: 0, smallest: r.amount, assets: new Set() }
-    p.payments += 1
-    p.usd += r.usd
-    p.assets.add(r.asset)
-    if (r.amount < p.smallest) p.smallest = r.amount
+    const p = payers.get(r.counterparty) ?? { payer: r.counterparty, payments: 0, dustPayments: 0, usd: 0, assets: new Set() }
+    if (r.asset === 'HBAR' && r.amount < DUST_TINYBARS) p.dustPayments += 1
+    else {
+      p.payments += 1
+      p.usd += r.usd
+      p.assets.add(r.asset)
+    }
     payers.set(r.counterparty, p)
   }
   const ranked = [...payers.values()].sort((a, b) => b.usd - a.usd)
@@ -31,8 +34,8 @@ export async function check(account, { get, lineage, window = 100 }) {
   const out = ranked.map((p, i) => {
     const t = traced[i]
     const verdict = !t ? 'not traced' : t.related ? (t.via === account ? 'self' : 'related') : t.unverifiable ? 'unverified' : 'external'
-    const dust = [...p.assets].every(a => a === 'HBAR') && p.smallest < DUST_TINYBARS
-    return { payer: p.payer, verdict, dust, payments: p.payments, usd: round(p.usd), assets: [...p.assets], via: t?.via, path: t?.path, hubsSkipped: t?.hubs }
+    const dust = p.payments === 0
+    return { payer: p.payer, verdict, dust, payments: p.payments, dustPayments: p.dustPayments, usd: round(p.usd), assets: [...p.assets], via: t?.via, path: t?.path, hubsSkipped: t?.hubs }
   })
 
   const usd = pred => round(out.filter(pred).reduce((a, p) => a + p.usd, 0))

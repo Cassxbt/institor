@@ -18,7 +18,7 @@ export function client(role) {
 }
 
 export async function mirror(path, attempt = 0) {
-  const res = await fetch(`${MIRROR}${path}`)
+  const res = await fetch(`${MIRROR}${path}`, { signal: AbortSignal.timeout(10_000) })
   if ((res.status === 429 || res.status >= 500) && attempt < 3) {
     await new Promise(r => setTimeout(r, 500 * 2 ** attempt))
     return mirror(path, attempt + 1)
