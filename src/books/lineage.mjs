@@ -6,7 +6,7 @@
 export const DEPTH = 2
 export const HUB_CREATIONS = 25
 export const HUB_RECIPIENTS = 10
-const MAX_FUNDERS = 5
+const MAX_FUNDERS = 3
 
 const isSystem = id => Number(id.split('.')[2]) <= 1000
 const payerOf = tx => tx.transaction_id.split('-')[0]

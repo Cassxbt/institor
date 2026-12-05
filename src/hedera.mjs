@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
 import { AccountId, Client, PrivateKey } from '@hashgraph/sdk'
+import { keyOf } from './keys.mjs'
 
 export const MIRROR = 'https://mainnet-public.mirrornode.hedera.com/api/v1'
 
@@ -9,10 +9,8 @@ export const accounts = {
   'agent-b': '0.0.10977857',
 }
 
-const keys = () => JSON.parse(readFileSync(new URL('../.keys/agents.json', import.meta.url)))
-
-export const evmAddress = role => keys()[role].evmAddress
-export const privateKey = role => PrivateKey.fromStringECDSA(keys()[role].privateKey.slice(2))
+export const evmAddress = role => keyOf(role).evmAddress
+export const privateKey = role => PrivateKey.fromStringECDSA(keyOf(role).privateKey.slice(2))
 
 export function client(role) {
   if (!accounts[role]) throw new Error(`${role} has no Hedera account id yet`)

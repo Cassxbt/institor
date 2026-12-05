@@ -1,8 +1,9 @@
-import { readFileSync } from 'node:fs'
 import { TopicMessageSubmitTransaction } from '@hashgraph/sdk'
 import { client, mirror } from './hedera.mjs'
 
-const { ledgers } = JSON.parse(readFileSync(new URL('../deployments/hedera.json', import.meta.url)))
+import deployment from '../deployments/hedera.json' with { type: 'json' }
+
+const { ledgers } = deployment
 export const ledgerOf = label => ledgers[label]
 
 // HCS caps a message at 1024 bytes; entries are kept well under that so none is ever chunked.

@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
 import { privateKeyToAccount } from 'viem/accounts'
+import { keyOf } from './keys.mjs'
 
 export const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? 'https://ethereum-sepolia-rpc.publicnode.com'
 
@@ -30,8 +30,4 @@ export const fleet = {
   ],
 }
 
-export function account(role) {
-  const keys = JSON.parse(readFileSync(new URL('../.keys/agents.json', import.meta.url)))
-  if (!keys[role]) throw new Error(`no key for role ${role}`)
-  return privateKeyToAccount(keys[role].privateKey)
-}
+export const account = role => privateKeyToAccount(keyOf(role).privateKey)
