@@ -16,7 +16,11 @@ Each agent uses one secp256k1 key on Hedera (as its ECDSA alias account) and on 
 
 An agent's books cover exactly the accounts its ENS name lists as owned accounts (ENSIP-28) whose consent proofs verify, on Hedera (chain 295) and Base (chain 8453). Anything outside that list is a counterparty.
 
-The **fleet** is the parent plus every agent under institor.eth. A counterparty is **related** if it is a fleet account, or if its first funding traces back to a fleet account. The trace uses only the public mirror node.
+The **fleet** is the parent plus every agent under institor.eth. The **related set** is the fleet plus the accounts that funded it: the builder's wallet that seeded the parent (0.0.10977535) is related, so the builder paying an agent never counts as revenue.
+
+A counterparty is **related** if it is in the related set, or if its funding lineage (who funded it, and who funded that, two hops back) reaches the related set. An account's funder is the payer of the transaction that created it, read from the public mirror node.
+
+An ancestor that has itself created 25 or more accounts is treated as a hub (a wallet provider, exchange or custodian) and is not followed, because sharing it says nothing about common control. Balance is not a usable test: HashPack's account creator 0.0.1319851 holds about 30,000 HBAR and has created far more than 100 accounts, including the builder's wallet. The verifier shows where each trace stopped.
 
 ## What counts
 
