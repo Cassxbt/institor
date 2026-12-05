@@ -79,3 +79,36 @@ test('outbound payments to outsiders are costs; to the fleet they are intercompa
   assert.deepEqual(buildBooks({ ...base, txs: [pay('0.0.10977549')] }).rows.map(r => [r.kind, r.counterparty, r.amount]),
     [['cost', 'network fee', -200_000n], ['intercompany', '0.0.10977549', -10_000_000n]])
 })
+
+test('a payer who splits one payment between the agent and someone else is credited only the agent’s share', () => {
+  const split = sale({ transfers: [
+    { account: '0.0.98', amount: 100000 }, { account: '0.0.10571514', amount: -100000 },
+    { account: '0.0.5555555', amount: -1_005_000_000 }, { account: CENSOR, amount: 50_000_000 }, { account: '0.0.6666666', amount: 955_000_000 },
+  ] })
+  const { rows } = buildBooks({ ...base, txs: [split], ledger: [saleEntry] })
+  assert.deepEqual(rows.map(r => [r.kind, r.counterparty, r.amount]), [['revenue', '0.0.5555555', 50_000_000n]])
+})
+
+test('two payers into one transaction are allocated pro rata and sum to what the agent received', () => {
+  const two = sale({ transfers: [
+    { account: '0.0.98', amount: 100000 }, { account: '0.0.10571514', amount: -100000 },
+    { account: '0.0.5555555', amount: -30_000_000 }, { account: '0.0.5555556', amount: -10_000_000 }, { account: CENSOR, amount: 40_000_000 },
+  ] })
+  const { rows } = buildBooks({ ...base, txs: [two], ledger: [] })
+  assert.deepEqual(rows.map(r => [r.counterparty, r.amount]), [['0.0.5555555', 30_000_000n], ['0.0.5555556', 10_000_000n]])
+})
+
+test('rows reconcile with the agent’s net movement even when a system account pays it (staking reward)', () => {
+  const reward = sale({ transaction_id: `${CENSOR}-1796470200-000000001`, transfers: [
+    { account: '0.0.98', amount: 200000 }, { account: '0.0.800', amount: -7_000_000 }, { account: CENSOR, amount: 6_800_000 },
+  ] })
+  const { rows } = buildBooks({ ...base, txs: [reward] })
+  assert.equal(rows.reduce((a, r) => a + r.amount, 0n), 6_800_000n)
+  assert.deepEqual(rows.map(r => [r.kind, r.counterparty]), [['cost', 'network fee'], ['unmatched', 'staking reward']])
+})
+
+test('a malformed ledger entry is reported, not fatal', () => {
+  const { rows, malformed } = buildBooks({ ...base, txs: [sale()], ledger: [{ type: 'sale' }, { type: 'sale', tx: '0xabc' }, saleEntry] })
+  assert.equal(rows[0].kind, 'revenue')
+  assert.equal(malformed.length, 2)
+})

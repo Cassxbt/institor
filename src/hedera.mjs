@@ -19,11 +19,17 @@ export function client(role) {
   return Client.forMainnet().setOperator(AccountId.fromString(accounts[role]), privateKey(role))
 }
 
-export async function mirror(path) {
+export async function mirror(path, attempt = 0) {
   const res = await fetch(`${MIRROR}${path}`)
+  if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+    await new Promise(r => setTimeout(r, 500 * 2 ** attempt))
+    return mirror(path, attempt + 1)
+  }
   if (!res.ok) throw new Error(`mirror ${path}: ${res.status}`)
   return res.json()
 }
+
+export const mirrorOrNull = path => mirror(path).catch(e => (String(e).endsWith(': 404') ? null : Promise.reject(e)))
 
 export async function balanceOf(idOrEvm) {
   const d = await mirror(`/accounts/${idOrEvm}`).catch(() => null)

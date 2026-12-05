@@ -12,6 +12,9 @@ export const ens = {
   mockUsdc: '0x240b0316df57887dbbe58b586508b19e633a14aa',
 }
 
+// Wallets the builder used to fund the fleet. Pinned rather than derived, so no lineage rule can drop them.
+export const builderWallets = ['0.0.10977535']
+
 export const chains = { sepolia: 11155111, base: 8453, hedera: 295 }
 
 export const usdc = {

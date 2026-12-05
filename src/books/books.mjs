@@ -33,10 +33,34 @@ function movements(entries, agent, payer, fee) {
   return { mine, counterparties }
 }
 
+// Splits the agent's net movement across the counterparties on the other side, in proportion to what
+// each moved, so the rows for a transaction always sum to exactly what the agent gained or lost.
+function allocate(mine, counterparties, residualParty) {
+  const abs = x => (x < 0n ? -x : x)
+  const want = abs(mine)
+  const total = counterparties.reduce((a, [, v]) => a + abs(v), 0n)
+  const sign = mine < 0n ? -1n : 1n
+  const shares = counterparties.map(([id, v]) => [id, total > want ? (want * abs(v)) / total : abs(v)])
+  if (total > want && shares.length) {
+    const largest = shares.reduce((a, b) => (b[1] > a[1] ? b : a))
+    largest[1] += want - shares.reduce((a, [, v]) => a + v, 0n)
+  }
+  const out = shares.filter(([, v]) => v !== 0n).map(([id, v]) => [id, sign * v])
+  const residual = want - shares.reduce((a, [, v]) => a + v, 0n)
+  if (residual > 0n) out.push([residualParty, sign * residual])
+  return out
+}
+
 export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
-  const sales = new Map(
-    ledger.filter(e => e.type === 'sale' && !String(e.chain ?? 'hedera').startsWith('eip155')).map(e => [normalizeTxId(e.tx), e]),
-  )
+  const sales = new Map()
+  const malformed = []
+  for (const e of ledger.filter(e => e.type === 'sale' && !String(e.chain ?? '').startsWith('eip155'))) {
+    try {
+      sales.set(normalizeTxId(e.tx), e)
+    } catch {
+      malformed.push(e)
+    }
+  }
   const rows = []
 
   for (const tx of txs) {
@@ -59,9 +83,8 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
     for (const leg of legs) {
       const { mine, counterparties } = movements(leg.entries, agent, payer, leg.fee)
       if (mine === 0n) continue
-      const parties = counterparties.length ? counterparties : [['unknown', -mine]]
-      for (const [counterparty, theirs] of parties) {
-        const amount = -theirs
+      const residualParty = leg.entries.some(t => t.account === '0.0.800' && t.amount < 0) ? 'staking reward' : 'unknown'
+      for (const [counterparty, amount] of allocate(mine, counterparties, residualParty)) {
         const note = leg.unpriced ? 'unpriced token' : undefined
         if (amount > 0n) {
           const sale = sales.get(normalizeTxId(tx.transaction_id))
@@ -79,6 +102,7 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
   const costUsd = 0 - sum(r => r.kind === 'cost')
   return {
     rows,
+    malformed,
     totals: {
       revenueUsd,
       costUsd,

@@ -1,67 +1,93 @@
-// Who funded an account, and whether a payer's funding lineage reaches a related set.
-// "Funder" is the payer of the transaction that created the account. Ancestors that have
-// created many accounts (wallet providers, exchanges) are hubs: sharing one proves nothing.
+// Is a payer the same money as the accounts we must exclude? An account's funders are its creator
+// plus every account that sent it value (HBAR or tokens) in its first 100 transactions. A payer is
+// related if a breadth-first walk over funders, two hops deep, reaches a pinned root. Hubs (wallet
+// providers, exchanges, relays) are recorded but not walked through: sharing one proves nothing.
 
-export const HUB_THRESHOLD = 25
 export const DEPTH = 2
+export const HUB_CREATIONS = 25
+export const HUB_RECIPIENTS = 10
+const MAX_FUNDERS = 5
+
+const isSystem = id => Number(id.split('.')[2]) <= 1000
+const payerOf = tx => tx.transaction_id.split('-')[0]
+
+function senders(tx, to) {
+  const out = []
+  for (const leg of [tx.transfers ?? [], tx.token_transfers ?? []]) {
+    if (!leg.some(t => t.account === to && t.amount > 0)) continue
+    const fee = leg === tx.transfers ? Number(tx.charged_tx_fee ?? 0) : 0
+    for (const t of leg) {
+      const net = t.amount + (t.account === payerOf(tx) ? fee : 0)
+      if (t.account !== to && !isSystem(t.account) && net < 0) out.push(t.account)
+    }
+  }
+  return out
+}
 
 export function createLineage(get) {
-  const funders = new Map()
-  const hubs = new Map()
-
-  async function funderOf(id) {
-    if (!funders.has(id)) {
-      funders.set(id, (async () => {
-        const account = await get(`/accounts/${id}?transactions=false`)
-        if (!account?.created_timestamp) return null
-        const { transactions } = await get(`/transactions?timestamp=${account.created_timestamp}`)
-        const payer = transactions?.[0]?.transaction_id.split('-')[0]
-        return payer && payer !== id ? payer : null
-      })())
-    }
-    return funders.get(id)
+  const memo = new Map()
+  const once = (key, fn) => {
+    if (!memo.has(key)) memo.set(key, fn())
+    return memo.get(key)
   }
 
-  async function isHub(id) {
-    if (!hubs.has(id)) {
-      hubs.set(id, (async () => {
-        const { transactions } = await get(`/transactions?account.id=${id}&transactiontype=CRYPTOCREATEACCOUNT&limit=100`)
-        return transactions.filter(t => t.transaction_id.startsWith(`${id}-`)).length >= HUB_THRESHOLD
-      })())
+  const fundersOf = id => once(`funders:${id}`, async () => {
+    const account = await get(`/accounts/${id}?transactions=false`)
+    if (!account?.created_timestamp) return []
+    const page = await get(`/transactions?account.id=${id}&order=asc&limit=100&timestamp=gte:${account.created_timestamp}`)
+    const found = new Set()
+    for (const tx of page?.transactions ?? []) {
+      if (tx.consensus_timestamp === account.created_timestamp && payerOf(tx) !== id) found.add(payerOf(tx))
+      if (tx.result === 'SUCCESS') for (const s of senders(tx, id)) found.add(s)
     }
-    return hubs.get(id)
-  }
+    found.delete(id)
+    return [...found].filter(a => !isSystem(a))
+  })
 
-  // Returns the path walked, ending where it matched, hit a hub, or ran out of depth.
-  async function trace(id, related) {
-    const path = [id]
-    if (related.has(id)) return { related: true, via: id, path }
-    let current = id
-    for (let hop = 0; hop < DEPTH; hop++) {
-      const funder = await funderOf(current)
-      if (!funder) return { related: false, stop: 'no funder', path }
-      path.push(funder)
-      if (related.has(funder)) return { related: true, via: funder, path }
-      if (await isHub(funder)) return { related: false, stop: `hub ${funder}`, path }
-      current = funder
+  const isHub = id => once(`hub:${id}`, async () => {
+    const page = await get(`/transactions?account.id=${id}&limit=100`)
+    let creations = 0
+    const recipients = new Set()
+    for (const tx of page?.transactions ?? []) {
+      if (payerOf(tx) !== id) continue
+      if (tx.name === 'CRYPTOCREATEACCOUNT') creations++
+      for (const t of [...(tx.transfers ?? []), ...(tx.token_transfers ?? [])])
+        if (t.amount > 0 && t.account !== id && !isSystem(t.account)) recipients.add(t.account)
     }
-    return { related: false, stop: 'depth', path }
-  }
+    return creations >= HUB_CREATIONS || recipients.size >= HUB_RECIPIENTS
+  })
 
-  // The accounts themselves plus their non-hub ancestors.
-  async function relatedSet(roots) {
-    const set = new Set(roots)
-    for (const root of roots) {
-      let current = root
-      for (let hop = 0; hop < DEPTH; hop++) {
-        const funder = await funderOf(current)
-        if (!funder || (await isHub(funder))) break
-        set.add(funder)
-        current = funder
+  async function trace(id, roots) {
+    if (roots.has(id)) return { related: true, via: id, path: [id], hubs: [] }
+    const parent = new Map([[id, null]])
+    const hubs = []
+    let frontier = [id]
+    for (let hop = 0; hop < DEPTH && frontier.length; hop++) {
+      const next = []
+      for (const node of frontier) {
+        for (const funder of (await fundersOf(node)).slice(0, MAX_FUNDERS)) {
+          if (parent.has(funder)) continue
+          parent.set(funder, node)
+          if (roots.has(funder)) {
+            const path = [funder]
+            for (let n = node; n; n = parent.get(n)) path.unshift(n)
+            return { related: true, via: funder, path, hubs }
+          }
+          if (await isHub(funder)) hubs.push(funder)
+          else next.push(funder)
+        }
       }
+      frontier = next
     }
-    return set
+    return { related: false, path: [id], hubs }
   }
 
-  return { funderOf, isHub, trace, relatedSet }
+  // For checking someone else's account: the account plus its direct, non-hub funders.
+  async function rootsFor(id) {
+    const roots = new Set([id])
+    for (const f of await fundersOf(id)) if (!(await isHub(f))) roots.add(f)
+    return roots
+  }
+
+  return { fundersOf, isHub, trace, rootsFor }
 }
