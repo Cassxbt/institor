@@ -20,9 +20,9 @@ An agent's books cover exactly the accounts its ENS name lists as owned accounts
 
 The **fleet** is the parent plus every agent under institor.eth. The **pinned roots** are the fleet plus the builder's wallets: 0.0.10977535, which seeded the parent on Hedera, and 0xaf8d…a6a9, which sent the parent its USDC on Base. They are named in `src/config.mjs`, not derived, so no rule below can drop them: the builder paying an agent never counts as revenue.
 
-An account's **funding window** runs from its creation to its first self-paid transaction, inclusive: the money it had before it could act, not its later customers. Its **funders** are its creator plus every account that sent it value in that window. Dust (under 1000 tinybars, or under $0.001 of a priced token) is ignored. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
+An account's **funding window** runs from its creation to the first transaction it pays for, or the first in which value leaves it, inclusive: the money it had before it could act, not its later customers. (An x402-only account may never pay a fee itself, because the facilitator submits its payments.) A contract never acts on its own and is judged by its creator and what it received. Its **funders** are its creator plus every account that sent it value in that window. Dust (under 1000 tinybars, or under $0.001 of a priced token) is ignored. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
 
-A Hedera counterparty is **related** if it is a pinned root, if any of its funders is one, or if any funder of its five largest funders is one (two hops). The window is read for up to five pages of history; if it still has not ended, the counterparty is **unverifiable**.
+A Hedera counterparty is **related** if it is a pinned root, if any of its funders is one, or if any funder of its five largest funders is one (two hops). The window is read for up to five non-empty pages of history (the mirror steps through time in windows that can be empty; 48 fetches cover all of mainnet). If the window still has not ended, the counterparty is **unverifiable**.
 
 A **hub** is an account that created 25 or more accounts, or paid 10 or more distinct accounts, in its last 100 transactions: a wallet provider, exchange or relay. Hubs are not walked through, because sharing one says nothing about common control, but a hub's own funders are checked once, so an account made to look like a hub cannot hide who funded it. Measured on mainnet: HashPack's creator 0.0.1319851 created 100 of its last 100, an exchange hot wallet paid 16 accounts, and the builder's wallet paid 1. Balance is not a usable test, since HashPack's creator holds about 30,000 HBAR.
 
@@ -53,9 +53,10 @@ HBAR amounts convert to USD at the Hedera network exchange rate in force at each
 
 ## Solvency rule
 
-- **Seed capital** is every HBAR transfer from the parent that arrived before the agent first paid for a transaction itself, each valued at the rate when it arrived. Both agents were seeded with 15 HBAR (scout in two parts: 0.1 HBAR at creation, then 14.9).
+- **Seed capital** is, on each chain, every transfer from the parent that arrived before the agent first spent anything on that chain, each valued when it arrived. Both agents were seeded with 15 HBAR on Hedera (scout in two parts: 0.1 HBAR at creation, then 14.9) and 0.9 USDC on Base, about $1.58 each.
 - **Loss limit: 10% of seed capital.** An agent whose net income falls below minus the loss limit is insolvent. An agent whose net income exceeds plus 10% of its seed capital may seed a new agent from its own retained earnings, never from a top-up by the parent.
-- **The reaper** (`scripts/reaper.mjs`) recomputes every agent's books from public data and posts a `verdict` to the parent's ledger. For an insolvent agent it then: revokes the agent's `agent-status` role on its resolver, sets `agent-status` to `insolvent` and clears its endpoints, sweeps its HBAR and Base USDC to the parent, and posts a `shutdown` statement. Revocation comes first, so the agent cannot overwrite its own status.
+- **The reaper** (`scripts/reaper.mjs`) recomputes every agent's books from public data. Run with `--execute`, it posts a `verdict` to the parent's ledger for each agent not already shut down. For an insolvent agent it then: revokes the agent's `agent-status` role on its resolver, sets `agent-status` to `insolvent` and clears its endpoints, sweeps its HBAR and Base USDC to the parent, and posts a `shutdown` statement. Revocation comes first, so the agent cannot overwrite its own status. A shutdown counts as done only once its statement is posted, so an interrupted one resumes on the next run; anything that reaches a shut-down agent later is swept and recorded as a `sweep`.
+- **The service obeys ENS.** Before taking a payment, the seller reads the agent's `agent-status` (cached for a minute). Anything but `solvent` refuses the sale; if ENS cannot be read, it refuses too.
 
 ## Ledger entries
 
@@ -69,7 +70,7 @@ parent {"v":1,"type":"verdict","agent":"censor.institor.eth","status":"solvent",
 parent {"v":1,"type":"shutdown","agent":"...","net_usd":"...","loss_limit_usd":"...","ens":["<tx>"],"hedera_sweep":"<tx id>","base_sweep":"<tx hash>"}
 ```
 
-A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A malformed entry is listed by the verifier and otherwise ignored.
+Payments settle before the service runs (x402 `upfront`), so an agent never spends on a request whose payment does not settle. A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A malformed entry is listed by the verifier and otherwise ignored.
 
 ## Known limits
 
@@ -88,6 +89,6 @@ What the code enforces today, and what is still being built. This section change
 | Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned roots only |
 | Cost entries matched to Base payments | Enforced |
 | Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`); shutdown simulated against the live resolvers, not yet triggered |
-| Service refuses an agent ENS marks insolvent | Not built yet |
+| Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`) |
 | Scheduled reaper runs | Not built yet |
 | Spawn from retained earnings | Not built yet |
