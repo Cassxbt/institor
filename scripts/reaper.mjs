@@ -1,0 +1,97 @@
+// Recomputes every agent's books from public data, applies the solvency rule, posts a verdict to the
+// parent's ledger, and shuts down any insolvent agent. Dry run by default; --execute acts.
+//
+// Shutdown order (docs/SPEC.md): revoke the agent's ENS record permission, clear its endpoints and
+// mark it insolvent, sweep its balances to the parent, then post the final statement.
+import { createPublicClient, createWalletClient, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
+import { sepolia } from 'viem/chains'
+import { AccountBalanceQuery, Hbar, TransferTransaction } from '@hashgraph/sdk'
+import { SEPOLIA_RPC, account, fleet } from '../src/config.mjs'
+import { accounts, client as hederaClient } from '../src/hedera.mjs'
+import { append } from '../src/ledger.mjs'
+import { booksOf } from '../src/books/fetch.mjs'
+import { evaluate } from '../src/solvency.mjs'
+import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
+import { dnsName } from '../src/ens/profile.mjs'
+import { transferUsdc, usdcBalance } from '../src/base-transfer.mjs'
+
+const execute = process.argv.includes('--execute')
+const parentLedger = { key: fleet.parent.key, label: 'parent' }
+const ENDPOINT_KEYS = ['agent-endpoint[x402]', 'agent-endpoint[web]']
+const HEDERA_FEE_RESERVE = new Hbar(0.01)
+const sepoliaClient = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+const usd = x => x.toFixed(6)
+
+async function shutdown(agent, verdict) {
+  const name = `${agent.label}.${fleet.parent.name}`
+  const signer = account(agent.key)
+  const parent = account(fleet.parent.key)
+  const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC), account: parent })
+  const resolver = await sepoliaClient.getEnsResolver({ name })
+  const statusResource = BigInt(keccak256(stringToHex('agent-status')))
+  const record = {}
+
+  const write = async (functionName, args) => {
+    const hash = await wallet.writeContract({ address: resolver, abi: resolverAbi, functionName, args })
+    const receipt = await sepoliaClient.waitForTransactionReceipt({ hash })
+    if (receipt.status !== 'success') throw new Error(`${functionName} reverted: ${hash}`)
+    return hash
+  }
+
+  if ((await sepoliaClient.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, signer.address] })) & ROLE_SET_TEXT)
+    record.revoke = await write('revokeRoles', [statusResource, ROLE_SET_TEXT, signer.address])
+  record.records = await write('multicall', [[
+    encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), 'agent-status', 'insolvent'] }),
+    ...ENDPOINT_KEYS.map(key => encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), key, ''] })),
+  ]])
+
+  const c = hederaClient(agent.key)
+  try {
+    const { hbars } = await new AccountBalanceQuery().setAccountId(accounts[agent.key]).execute(c)
+    const sweep = hbars.toTinybars().subtract(HEDERA_FEE_RESERVE.toTinybars())
+    if (sweep.greaterThan(0)) {
+      const tx = await new TransferTransaction()
+        .addHbarTransfer(accounts[agent.key], Hbar.fromTinybars(sweep.negate()))
+        .addHbarTransfer(accounts[fleet.parent.key], Hbar.fromTinybars(sweep))
+        .execute(c)
+      await tx.getReceipt(c)
+      record.hederaSweep = tx.transactionId.toString()
+    }
+  } finally {
+    c.close()
+  }
+
+  const usdcLeft = await usdcBalance(signer.address)
+  if (usdcLeft > 0n) record.baseSweep = await transferUsdc(signer, parent.address, usdcLeft, { port: 8789, memo: `Sweep of ${name} to the parent` })
+
+  return append(parentLedger, {
+    type: 'shutdown',
+    agent: name,
+    net_usd: usd(verdict.netUsd),
+    loss_limit_usd: usd(verdict.lossLimitUsd),
+    ens: [record.revoke, record.records].filter(Boolean),
+    hedera_sweep: record.hederaSweep ?? null,
+    base_sweep: record.baseSweep ?? null,
+  })
+}
+
+for (const agent of fleet.agents) {
+  const name = `${agent.label}.${fleet.parent.name}`
+  const books = await booksOf(agent.label)
+  const verdict = evaluate(books, accounts[fleet.parent.key], books.scope.hedera[0])
+  const status = await sepoliaClient.getEnsText({ name, key: 'agent-status' })
+  console.log(`${name}: ${verdict.status} (net ${usd(verdict.netUsd)}, limit ${usd(verdict.lossLimitUsd)}, headroom ${usd(verdict.headroomUsd)}); ENS status ${status}`)
+  if (!execute) continue
+
+  if (status === 'insolvent') continue
+  await append(parentLedger, {
+    type: 'verdict',
+    agent: name,
+    status: verdict.status,
+    net_usd: usd(verdict.netUsd),
+    loss_limit_usd: usd(verdict.lossLimitUsd),
+    headroom_usd: usd(verdict.headroomUsd),
+  })
+  if (verdict.status === 'insolvent') console.log(`${name}: shut down`, await shutdown(agent, verdict))
+}
+if (!execute) console.log('dry run; pass --execute to post verdicts and shut down insolvent agents')
