@@ -118,3 +118,14 @@ test('one ledger sale entry matches at most one inbound row, even when child rec
   const { rows } = buildBooks({ ...base, txs: [sale(), child], ledger: [saleEntry] })
   assert.deepEqual(rows.map(r => r.kind), ['revenue', 'unmatched'])
 })
+
+test('a related payer cannot launder its payment through a decoy in the same transaction', () => {
+  const decoy = sale({ transfers: [
+    { account: '0.0.98', amount: 100000 }, { account: '0.0.10571514', amount: -100000 },
+    { account: '0.0.10977535', amount: -50_000_000 }, // the builder pays the agent
+    { account: '0.0.5555555', amount: -950_000_000 }, // an outsider pays a third party
+    { account: CENSOR, amount: 50_000_000 }, { account: '0.0.6666666', amount: 950_000_000 },
+  ] })
+  const { rows } = buildBooks({ ...base, txs: [decoy], ledger: [{ ...saleEntry, payer: '0.0.5555555' }] })
+  assert.deepEqual(rows.map(r => [r.kind, r.counterparty, r.amount]), [['intercompany', '0.0.10977535', 50_000_000n]])
+})

@@ -35,18 +35,29 @@ function movements(entries, agent, payer, fee) {
 
 // Splits the agent's net movement across the counterparties on the other side, in proportion to what
 // each moved, so the rows for a transaction always sum to exactly what the agent gained or lost.
-function allocate(mine, counterparties, residualParty) {
+// Related counterparties are filled first, so a related payer cannot dilute its share behind an
+// unrelated party moving money elsewhere in the same transaction.
+function allocate(mine, counterparties, residualParty, isRelated) {
   const abs = x => (x < 0n ? -x : x)
-  const want = abs(mine)
-  const total = counterparties.reduce((a, [, v]) => a + abs(v), 0n)
   const sign = mine < 0n ? -1n : 1n
-  const shares = counterparties.map(([id, v]) => [id, total > want ? (want * abs(v)) / total : abs(v)])
-  if (total > want && shares.length) {
-    const largest = shares.reduce((a, b) => (b[1] > a[1] ? b : a))
-    largest[1] += want - shares.reduce((a, [, v]) => a + v, 0n)
+  let left = abs(mine)
+  const shares = []
+  const related = counterparties.filter(([id]) => isRelated(id))
+  const others = counterparties.filter(([id]) => !isRelated(id))
+  for (const [id, v] of related) {
+    const take = abs(v) < left ? abs(v) : left
+    shares.push([id, take])
+    left -= take
   }
+  const total = others.reduce((a, [, v]) => a + abs(v), 0n)
+  const proRata = others.map(([id, v]) => [id, total > left ? (left * abs(v)) / total : abs(v)])
+  if (total > left && proRata.length) {
+    const largest = proRata.reduce((a, b) => (b[1] > a[1] ? b : a))
+    largest[1] += left - proRata.reduce((a, [, v]) => a + v, 0n)
+  }
+  shares.push(...proRata)
   const out = shares.filter(([, v]) => v !== 0n).map(([id, v]) => [id, sign * v])
-  const residual = want - shares.reduce((a, [, v]) => a + v, 0n)
+  const residual = abs(mine) - shares.reduce((a, [, v]) => a + v, 0n)
   if (residual > 0n) out.push([residualParty, sign * residual])
   return out
 }
@@ -84,7 +95,7 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
       const { mine, counterparties } = movements(leg.entries, agent, payer, leg.fee)
       if (mine === 0n) continue
       const residualParty = leg.entries.some(t => t.account === '0.0.800' && t.amount < 0) ? 'staking reward' : 'unknown'
-      for (const [counterparty, amount] of allocate(mine, counterparties, residualParty)) {
+      for (const [counterparty, amount] of allocate(mine, counterparties, residualParty, isRelated)) {
         const note = leg.unpriced ? 'unpriced token' : undefined
         if (amount > 0n) {
           const key = normalizeTxId(tx.transaction_id)
