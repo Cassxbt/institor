@@ -3,7 +3,7 @@ import { packetToBytes } from 'viem/ens'
 import { resolverAbi } from './abi.mjs'
 import { paymentPreference } from './interop.mjs'
 import { accountsKey, encodeAccounts, proofKey, signConsent } from './ownedAccounts.mjs'
-import { chains, usdc } from '../config.mjs'
+import { chains } from '../config.mjs'
 
 export const dnsName = name => toHex(packetToBytes(name))
 export const evmCoinType = chainId => 0x80000000n | BigInt(chainId)
@@ -12,6 +12,8 @@ const setText = (name, key, value) => encodeFunctionData({ abi: resolverAbi, fun
 const setAddress = (name, coinType, addr) => encodeFunctionData({ abi: resolverAbi, functionName: 'setAddress', args: [dnsName(name), coinType, addr] })
 const setData = (name, key, value) => encodeFunctionData({ abi: resolverAbi, functionName: 'setData', args: [dnsName(name), key, value] })
 
+export const setDataCall = setData
+export const setAddressCall = setAddress
 export const textCalls = (name, texts) => Object.entries(texts).map(([k, v]) => setText(name, k, v))
 
 // Payment addresses on Ethereum, Base and Hedera share one key; ENSIP-28 lists the same key as an
@@ -25,7 +27,7 @@ export async function agentCalls({ name, signer, texts, consentDays = 60 }) {
     setAddress(name, 60n, signer.address),
     setAddress(name, evmCoinType(chains.base), signer.address),
     setAddress(name, evmCoinType(chains.hedera), signer.address),
-    setData(name, 'payment-preference', paymentPreference([[chains.hedera, usdc.hedera], [chains.base, usdc.base]])),
+    setData(name, 'payment-preference', paymentPreference([[chains.hedera]])),
     setData(name, 'accounts-chains', encodeAbiParameters(owned.map(() => ({ type: 'uint256' })), owned.map(BigInt))),
   ]
   for (const chainId of owned) {

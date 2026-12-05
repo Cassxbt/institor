@@ -1,6 +1,8 @@
 import { privateKeyToAccount } from 'viem/accounts'
 import { keyOf } from './keys.mjs'
 
+export const SERVICE_URL = process.env.SERVICE_URL ?? 'https://institor-inky.vercel.app'
+
 export const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? 'https://ethereum-sepolia-rpc.publicnode.com'
 
 export const ens = {
