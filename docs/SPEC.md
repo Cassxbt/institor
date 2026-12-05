@@ -1,6 +1,6 @@
 # Institor: books and solvency rules
 
-First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were then revised after an independent stress test found that the first version followed account creators rather than funders. Every revision is in git, and the sha256 of each revision is posted to the parent's ledger so its time is fixed by Hedera consensus rather than by commit timestamps.
+First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were revised twice that day after independent stress tests found ways around them; every revision is in git. From the third revision on, the sha256 of the committed file is posted to the parent's ledger (0.0.10977951), so its time is fixed by Hedera consensus rather than by commit timestamps. The first anchor (sequence 1) hashed the file without its trailing newline and does not match `git show bb97837:docs/SPEC.md`; later anchors hash the exact bytes.
 
 ## Fleet
 
@@ -18,11 +18,11 @@ An agent's books cover exactly the accounts its ENS name lists as owned accounts
 
 The **fleet** is the parent plus every agent under institor.eth. The **pinned roots** are the fleet plus the builder's wallet that seeded the parent (0.0.10977535). They are named in `src/config.mjs`, not derived, so no rule below can drop them: the builder paying an agent never counts as revenue.
 
-An account's **funders** are the payer of the transaction that created it plus every account that sent it value, in HBAR or tokens, in its first 100 transactions. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
+An account's **funders** are the payer of the transaction that created it, plus every account that sent it value (HBAR or tokens) before it first paid for a transaction of its own: the money it had before it could act, not its later customers. Senders are ranked by value, dust under 1000 tinybars is ignored, and the top five are kept. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
 
-A counterparty is **related** if it is a pinned root, or if a walk through funders, two hops deep and following at most three funders per account, reaches one.
+A counterparty is **related** if it is a pinned root, or if a walk through funders, two hops deep, reaches one.
 
-A **hub** is an account that created 25 or more accounts, or paid 10 or more distinct accounts, in its last 100 transactions: a wallet provider, exchange or relay. Hubs are recorded but not walked through, because sharing one says nothing about common control. Measured on mainnet: HashPack's creator 0.0.1319851 created 100 of its last 100, an exchange hot wallet paid 16 accounts, and the builder's wallet paid 1. Balance is not a usable test, since HashPack's creator holds about 30,000 HBAR. The verifier shows each trace's path and the hubs it skipped.
+A **hub** is an account that created 25 or more accounts, or paid 10 or more distinct accounts, in its last 100 transactions: a wallet provider, exchange or relay. Hubs are not walked through, because sharing one says nothing about common control, but a hub's own funders are checked once, so an account made to look like a hub cannot hide who funded it. Measured on mainnet: HashPack's creator 0.0.1319851 created 100 of its last 100, an exchange hot wallet paid 16 accounts, and the builder's wallet paid 1. Balance is not a usable test, since HashPack's creator holds about 30,000 HBAR. The verifier shows each trace's path and the hubs it skipped.
 
 ## What counts
 
@@ -32,6 +32,8 @@ Every number is rebuilt from public data: the Hedera mirror node, Base USDC tran
 |---|---|
 | Matches a `sale` entry on the agent's ledger, and the payer is not related | **Revenue** |
 | From a related account (seed capital, or a sale to another fleet agent) | **Intercompany**, excluded from revenue |
+
+On Base, the related set is the fleet's addresses plus the builder's Base wallet (0xaf8d...a6a9, which sent the parent its USDC). There is no funding trace on Base yet.
 | Matches no `sale` entry (for example unsolicited 1-tinybar spam), or comes from a system account such as a staking reward | **Unmatched**, excluded from revenue |
 
 | Outbound value from the agent | Booked as |
@@ -40,7 +42,7 @@ Every number is rebuilt from public data: the Hedera mirror node, Base USDC tran
 | Payment to an unrelated counterparty (inference, data) | **Cost**, matched to a `cost` entry where one exists; an unexplained payment is still a cost |
 | Transfer to a related account (sweep, return of capital) | **Intercompany**, not a cost |
 
-When one transaction moves value between the agent and several counterparties, the agent's net movement is split in proportion to what each moved, so a transaction's rows always sum to exactly what the agent gained or lost.
+When one transaction moves value between the agent and several counterparties, related counterparties are allocated their full share first and the rest is split in proportion to what each moved, so a transaction's rows always sum to exactly what the agent gained or lost and a related payment cannot hide behind an unrelated one.
 
 HBAR amounts convert to USD at the Hedera network exchange rate in force at each transaction's consensus time (mirror node `/network/exchangerate?timestamp=`). USDC counts at $1.
 
@@ -67,6 +69,19 @@ A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A
 
 ## Known limits
 
-- The trace reads each account's first 100 transactions, two hops deep. A related party that routes money through an exchange, or through more fresh accounts than that, can evade it; the trace makes self-dealing costlier and visible, it does not make it impossible.
+- The trace reads each account's funding before it first acted, within its first 100 transactions, two hops deep. A sockpuppet funded through an exchange, through more fresh accounts than that, or topped up by the builder only after it started transacting, is not caught. The trace makes self-dealing costlier and visible; it does not make it impossible.
 - Two cooperating parties can produce the same records (ENSIP-28 says so too). The rules exclude the fleet's own money, not collusion with strangers.
 - Price risk on HBAR held as float is not booked as a cost or gain; equity is reported separately at the current rate.
+
+## Status
+
+What the code enforces today, and what is still being built. This section changes as the build does.
+
+| Rule | Status |
+|---|---|
+| Scope from ENSIP-28 owned accounts on Hedera and Base | Enforced (`src/books/fetch.mjs`) |
+| Revenue, intercompany, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
+| Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned addresses only |
+| Cost entries matched to Base payments | Enforced; a cost with no entry is still a cost |
+| `epoch` entries and the disagreement display | Not built yet |
+| Loss limit, shutdown and spawn | Not built yet |
