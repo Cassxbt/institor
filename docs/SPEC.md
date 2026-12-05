@@ -1,28 +1,32 @@
 # Institor: books and solvency rules
 
-First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were revised twice that day after independent stress tests found ways around them; every revision is in git. From the third revision on, the sha256 of the committed file is posted to the parent's ledger (0.0.10977951), so its time is fixed by Hedera consensus rather than by commit timestamps. The first anchor (sequence 1) hashed the file without its trailing newline and does not match `git show bb97837:docs/SPEC.md`; later anchors hash the exact bytes.
+First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purchase by the parent, which books as intercompany). The related-party rules were then revised four times that day, each time after an independent stress test found a way around them; `git log docs/SPEC.md` shows every revision. From commit bb97837 on, the sha256 of each committed revision is posted to the parent's ledger (0.0.10977951), so its time is fixed by Hedera consensus rather than by commit timestamps. The first anchor (sequence 1) hashed bb97837 without its trailing newline and does not match it; later anchors hash the exact bytes, which `git show <commit>:docs/SPEC.md | shasum -a 256` reproduces.
 
 ## Fleet
 
 | Role | ENS (Sepolia) | Hedera account | Ledger topic | Base wallet |
 |---|---|---|---|---|
-| parent | institor.eth | 0.0.10977549 | see deployments/hedera.json | 0xBA9471Bd0eaD852Afd9C573F656645Df24c1F46a |
+| parent | institor.eth | 0.0.10977549 | 0.0.10977951 | 0xBA9471Bd0eaD852Afd9C573F656645Df24c1F46a |
 | scout | scout.institor.eth | 0.0.10977550 | 0.0.10977861 | 0xb4A6d6d913f7aED77B1810478F860adCDfEce3Be |
 | censor | censor.institor.eth | 0.0.10977857 | 0.0.10977862 | 0x690932b5EC8c7A6078e3d106a1F90D3742B0B788 |
 
-Each agent uses one secp256k1 key on Hedera (as its ECDSA alias account) and on Base.
+Each agent uses one secp256k1 key on Hedera (as its ECDSA alias account) and on Base. The addresses are pinned in `src/config.mjs`, so the verifier runs from a clone with no keys.
 
 ## Scope of an agent's books
 
 An agent's books cover exactly the accounts its ENS name lists as owned accounts (ENSIP-28) whose consent proofs verify, on Hedera (chain 295) and Base (chain 8453). Anything outside that list is a counterparty.
 
-The **fleet** is the parent plus every agent under institor.eth. The **pinned roots** are the fleet plus the builder's wallet that seeded the parent (0.0.10977535). They are named in `src/config.mjs`, not derived, so no rule below can drop them: the builder paying an agent never counts as revenue.
+## Who is related
 
-An account's **funders** are the payer of the transaction that created it, plus every account that sent it value (HBAR or tokens) before it first paid for a transaction of its own: the money it had before it could act, not its later customers. Senders are ranked by value, dust under 1000 tinybars is ignored, and the top five are kept. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
+The **fleet** is the parent plus every agent under institor.eth. The **pinned roots** are the fleet plus the builder's wallets: 0.0.10977535, which seeded the parent on Hedera, and 0xaf8d…a6a9, which sent the parent its USDC on Base. They are named in `src/config.mjs`, not derived, so no rule below can drop them: the builder paying an agent never counts as revenue.
 
-A counterparty is **related** if it is a pinned root, or if a walk through funders, two hops deep, reaches one.
+An account's **funding window** runs from its creation to its first self-paid transaction, inclusive: the money it had before it could act, not its later customers. Its **funders** are its creator plus every account that sent it value in that window. Dust (under 1000 tinybars, or under $0.001 of a priced token) is ignored. Creator alone is not enough: the builder's own wallet was created by HashPack's account creator and funded by an exchange.
 
-A **hub** is an account that created 25 or more accounts, or paid 10 or more distinct accounts, in its last 100 transactions: a wallet provider, exchange or relay. Hubs are not walked through, because sharing one says nothing about common control, but a hub's own funders are checked once, so an account made to look like a hub cannot hide who funded it. Measured on mainnet: HashPack's creator 0.0.1319851 created 100 of its last 100, an exchange hot wallet paid 16 accounts, and the builder's wallet paid 1. Balance is not a usable test, since HashPack's creator holds about 30,000 HBAR. The verifier shows each trace's path and the hubs it skipped.
+A Hedera counterparty is **related** if it is a pinned root, if any of its funders is one, or if any funder of its five largest funders is one (two hops). The window is read for up to five pages of history; if it still has not ended, the counterparty is **unverifiable**.
+
+A **hub** is an account that created 25 or more accounts, or paid 10 or more distinct accounts, in its last 100 transactions: a wallet provider, exchange or relay. Hubs are not walked through, because sharing one says nothing about common control, but a hub's own funders are checked once, so an account made to look like a hub cannot hide who funded it. Measured on mainnet: HashPack's creator 0.0.1319851 created 100 of its last 100, an exchange hot wallet paid 16 accounts, and the builder's wallet paid 1. Balance is not a usable test, since HashPack's creator holds about 30,000 HBAR.
+
+On Base there is no funding trace: a counterparty is related only if it is a pinned root.
 
 ## What counts
 
@@ -32,17 +36,16 @@ Every number is rebuilt from public data: the Hedera mirror node, Base USDC tran
 |---|---|
 | Matches a `sale` entry on the agent's ledger, and the payer is not related | **Revenue** |
 | From a related account (seed capital, or a sale to another fleet agent) | **Intercompany**, excluded from revenue |
-
-On Base, the related set is the fleet's addresses plus the builder's Base wallet (0xaf8d...a6a9, which sent the parent its USDC). There is no funding trace on Base yet.
+| Matches a `sale` entry, but the payer's funding is unverifiable | **Unverified**, excluded from revenue |
 | Matches no `sale` entry (for example unsolicited 1-tinybar spam), or comes from a system account such as a staking reward | **Unmatched**, excluded from revenue |
 
 | Outbound value from the agent | Booked as |
 |---|---|
 | Hedera network fee where the agent is the paying account | **Cost** |
-| Payment to an unrelated counterparty (inference, data) | **Cost**, matched to a `cost` entry where one exists; an unexplained payment is still a cost |
+| Payment to an unrelated counterparty (inference, data) | **Cost**. On Base it is matched to the ledger's `cost` entry where one exists; an unexplained payment is still a cost |
 | Transfer to a related account (sweep, return of capital) | **Intercompany**, not a cost |
 
-When one transaction moves value between the agent and several counterparties, related counterparties are allocated their full share first and the rest is split in proportion to what each moved, so a transaction's rows always sum to exactly what the agent gained or lost and a related payment cannot hide behind an unrelated one.
+When one transaction brings the agent value from several counterparties, related counterparties are allocated their full share first and the rest is split in proportion to what each moved, so a related payment cannot hide behind an unrelated one. Outbound value is split in proportion. Either way, a transaction's rows sum to exactly what the agent gained or lost.
 
 HBAR amounts convert to USD at the Hedera network exchange rate in force at each transaction's consensus time (mirror node `/network/exchangerate?timestamp=`). USDC counts at $1.
 
@@ -50,28 +53,29 @@ HBAR amounts convert to USD at the Hedera network exchange rate in force at each
 
 ## Solvency rule
 
-- Each agent is seeded with 15 HBAR from the parent. That is its capital, not income.
-- **Loss limit: 10% of seed capital** (1.5 HBAR, valued at the rate at seeding). An agent whose net income falls below minus the loss limit is insolvent.
-- An insolvent agent is shut down by the parent, in this order: revoke its ENS record permission, clear its endpoints and set `agent-status` to `insolvent`, sweep its remaining balances back to the parent, then write the final statement to the parent's verdict ledger.
-- An agent whose net income exceeds 10% of its seed capital may seed a new agent from its own retained earnings, never from a top-up by the parent.
+- **Seed capital** is every HBAR transfer from the parent that arrived before the agent first paid for a transaction itself, each valued at the rate when it arrived. Both agents were seeded with 15 HBAR (scout in two parts: 0.1 HBAR at creation, then 14.9).
+- **Loss limit: 10% of seed capital.** An agent whose net income falls below minus the loss limit is insolvent. An agent whose net income exceeds plus 10% of its seed capital may seed a new agent from its own retained earnings, never from a top-up by the parent.
+- **The reaper** (`scripts/reaper.mjs`) recomputes every agent's books from public data and posts a `verdict` to the parent's ledger. For an insolvent agent it then: revokes the agent's `agent-status` role on its resolver, sets `agent-status` to `insolvent` and clears its endpoints, sweeps its HBAR and Base USDC to the parent, and posts a `shutdown` statement. Revocation comes first, so the agent cannot overwrite its own status.
 
 ## Ledger entries
 
-One JSON object per HCS message, written only by the agent's key.
+One JSON object per HCS message. An agent's ledger is written only by the agent's key; the parent's only by the parent's.
 
 ```
-{"v":1,"type":"sale","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>"}
-{"v":1,"type":"cost","what":"inference","chain":"eip155:8453","tx":"<tx hash>","asset":"usdc","amount":"<atomic>","vendor":"blockrun.ai"}
-{"v":1,"type":"epoch","n":<n>,"revenue_usd":"...","cost_usd":"...","net_usd":"...","status":"solvent|insolvent"}
+agent  {"v":1,"type":"sale","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>"}
+agent  {"v":1,"type":"cost","what":"inference","chain":"eip155:8453","tx":"<tx hash>","asset":"usdc","amount":"<atomic>","vendor":"blockrun.ai"}
+parent {"v":1,"type":"spec","file":"docs/SPEC.md","sha256":"...","commit":"..."}
+parent {"v":1,"type":"verdict","agent":"censor.institor.eth","status":"solvent","net_usd":"...","loss_limit_usd":"...","headroom_usd":"..."}
+parent {"v":1,"type":"shutdown","agent":"...","net_usd":"...","loss_limit_usd":"...","ens":["<tx>"],"hedera_sweep":"<tx id>","base_sweep":"<tx hash>"}
 ```
 
-A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A malformed entry is listed by the verifier and otherwise ignored. An `epoch` entry is the agent's own claim about its books. The verifier recomputes the same figures from the chain and shows any disagreement.
+A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A malformed entry is listed by the verifier and otherwise ignored.
 
 ## Known limits
 
-- The trace reads each account's funding before it first acted, within its first 100 transactions, two hops deep. A sockpuppet funded through an exchange, through more fresh accounts than that, or topped up by the builder only after it started transacting, is not caught. The trace makes self-dealing costlier and visible; it does not make it impossible.
+- The trace reads each account's funding window, two hops deep. A sockpuppet funded through an exchange, through a chain of fresh accounts longer than that, or topped up by the builder only after it started transacting, is not caught. The trace makes self-dealing costlier and visible; it does not make it impossible.
 - Two cooperating parties can produce the same records (ENSIP-28 says so too). The rules exclude the fleet's own money, not collusion with strangers.
-- Price risk on HBAR held as float is not booked as a cost or gain; equity is reported separately at the current rate.
+- Price risk on HBAR held as float is not booked as a cost or gain.
 
 ## Status
 
@@ -80,8 +84,10 @@ What the code enforces today, and what is still being built. This section change
 | Rule | Status |
 |---|---|
 | Scope from ENSIP-28 owned accounts on Hedera and Base | Enforced (`src/books/fetch.mjs`) |
-| Revenue, intercompany, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
-| Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned addresses only |
-| Cost entries matched to Base payments | Enforced; a cost with no entry is still a cost |
-| `epoch` entries and the disagreement display | Not built yet |
-| Loss limit, shutdown and spawn | Not built yet |
+| Revenue, intercompany, unverified, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
+| Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned roots only |
+| Cost entries matched to Base payments | Enforced |
+| Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`); shutdown simulated against the live resolvers, not yet triggered |
+| Service refuses an agent ENS marks insolvent | Not built yet |
+| Scheduled reaper runs | Not built yet |
+| Spawn from retained earnings | Not built yet |
