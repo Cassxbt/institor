@@ -112,3 +112,9 @@ test('a malformed ledger entry is reported, not fatal', () => {
   assert.equal(rows[0].kind, 'revenue')
   assert.equal(malformed.length, 2)
 })
+
+test('one ledger sale entry matches at most one inbound row, even when child records share its transaction id', () => {
+  const child = sale({ consensus_timestamp: '1796470000.000000002' })
+  const { rows } = buildBooks({ ...base, txs: [sale(), child], ledger: [saleEntry] })
+  assert.deepEqual(rows.map(r => r.kind), ['revenue', 'unmatched'])
+})

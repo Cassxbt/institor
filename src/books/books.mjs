@@ -87,8 +87,11 @@ export function buildBooks({ agent, txs, ledger, isRelated, rateAt }) {
       for (const [counterparty, amount] of allocate(mine, counterparties, residualParty)) {
         const note = leg.unpriced ? 'unpriced token' : undefined
         if (amount > 0n) {
-          const sale = sales.get(normalizeTxId(tx.transaction_id))
-          const kind = isRelated(counterparty) ? 'intercompany' : sale && sale.payer === counterparty ? 'revenue' : 'unmatched'
+          const key = normalizeTxId(tx.transaction_id)
+          const sale = sales.get(key)
+          const matched = !isRelated(counterparty) && sale?.payer === counterparty
+          if (matched) sales.delete(key)
+          const kind = isRelated(counterparty) ? 'intercompany' : matched ? 'revenue' : 'unmatched'
           row(kind, counterparty, leg.asset, amount, leg.usd(amount), note)
         } else {
           row(isRelated(counterparty) ? 'intercompany' : 'cost', counterparty, leg.asset, amount, leg.usd(amount), note)
