@@ -13,18 +13,26 @@ import { check } from './products/censor.mjs'
 
 const FACILITATOR = 'https://api.blocky402.com'
 const NETWORK = 'hedera:mainnet'
-const ACCOUNT_ID = /^0\.0\.\d{1,10}$/
+const ACCOUNT_ID = /^0\.0\.[1-9]\d{0,9}$/
 const CACHE_MS = 10 * 60 * 1000
 
 const lineage = createLineage(get)
-const reports = new Map()
-const cached = (key, fn) => {
-  const hit = reports.get(key)
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.value
-  const value = fn().catch(e => (reports.delete(key), Promise.reject(e)))
-  reports.set(key, { at: Date.now(), value })
-  return value
+
+// Small TTL caches: reports (a second buyer within the window gets the same report, dated), and
+// account existence, so unpaid requests cannot turn into unbounded mirror traffic.
+function ttlCache(ms, limit) {
+  const map = new Map()
+  return (key, fn) => {
+    const hit = map.get(key)
+    if (hit && Date.now() - hit.at < ms) return hit.value
+    if (map.size >= limit) map.delete(map.keys().next().value)
+    const value = fn().catch(e => (map.delete(key), Promise.reject(e)))
+    map.set(key, { at: Date.now(), value })
+    return value
+  }
 }
+const reports = ttlCache(CACHE_MS, 500)
+const exists = ttlCache(CACHE_MS, 5000)
 
 export const services = {
   '/censor/check': {
@@ -35,9 +43,9 @@ export const services = {
     async validate(c) {
       const account = c.req.query('account') ?? ''
       if (!ACCOUNT_ID.test(account)) return c.json({ error: 'pass ?account=0.0.<number>' }, 400)
-      if (!(await get(`/accounts/${account}?transactions=false`))) return c.json({ error: 'account not found on Hedera mainnet' }, 404)
+      if (!(await exists(account, () => get(`/accounts/${account}?transactions=false`).then(Boolean)))) return c.json({ error: 'account not found on Hedera mainnet' }, 404)
     },
-    run: c => cached(c.req.query('account'), () => check(c.req.query('account'), { get, lineage })),
+    run: c => reports(c.req.query('account'), async () => ({ generatedAt: new Date().toISOString(), ...(await check(c.req.query('account'), { get, lineage })) })),
   },
 }
 
@@ -45,11 +53,16 @@ const agentOf = s => fleet.agents.find(a => a.key === s.agent)
 
 const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: FACILITATOR }))
   .register(NETWORK, new ExactHederaScheme())
-  .onAfterSettle(async ({ result, requirements, paymentPayload }) => {
+  .onAfterSettle(async ({ result, requirements, transportContext }) => {
     if (!result.success) return
-    const url = new URL(String(paymentPayload.resource?.url ?? 'http://x/'))
-    const service = services[url.pathname]
-    if (!service || requirements.payTo !== accounts[service.agent]) return
+    // The path comes from the server's own request context, never from the client-echoed resource URL.
+    const request = transportContext?.request
+    const service = services[request?.path]
+    if (!service || requirements.payTo !== accounts[service.agent]) {
+      console.error('settled payment with no matching service', request?.path, result.transaction)
+      return
+    }
+    const query = new URL(request.adapter.getUrl()).search
     const entry = {
       type: 'sale',
       service: service.id,
@@ -57,7 +70,7 @@ const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: F
       payer: result.payer,
       asset: requirements.asset,
       amount: requirements.amount,
-      req: createHash('sha256').update(url.pathname + url.search).digest('hex'),
+      req: createHash('sha256').update(request.path + query).digest('hex'),
     }
     // After the response: a slow ledger write must never hold up a buyer who has already paid.
     waitUntil(appendWithRetry(agentOf(service), entry))
