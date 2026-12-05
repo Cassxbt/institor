@@ -1,0 +1,57 @@
+// Base side of an agent's books: USDC Transfer logs into and out of its Base wallet, read from any
+// public Base node. Rows use the same shape and kinds as the Hedera side.
+import { createPublicClient, http, parseAbiItem } from 'viem'
+import { base } from 'viem/chains'
+import { usdc } from '../config.mjs'
+
+export const BASE_RPC = process.env.BASE_RPC ?? 'https://base-rpc.publicnode.com'
+const WINDOW = 49_999n
+const transfer = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 value)')
+
+export async function usdcTransfers(address, fromBlock, client = createPublicClient({ chain: base, transport: http(BASE_RPC) })) {
+  const head = await client.getBlockNumber()
+  const logs = []
+  for (let start = BigInt(fromBlock); start <= head; start += WINDOW + 1n) {
+    const end = start + WINDOW > head ? head : start + WINDOW
+    const [incoming, outgoing] = await Promise.all([
+      client.getLogs({ address: usdc.base, event: transfer, args: { to: address }, fromBlock: start, toBlock: end }),
+      client.getLogs({ address: usdc.base, event: transfer, args: { from: address }, fromBlock: start, toBlock: end }),
+    ])
+    logs.push(...incoming, ...outgoing)
+  }
+  const blocks = new Map()
+  for (const l of logs) if (!blocks.has(l.blockNumber)) blocks.set(l.blockNumber, client.getBlock({ blockNumber: l.blockNumber }).then(b => b.timestamp))
+  const seen = new Set()
+  const out = []
+  for (const l of logs.sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : Number(a.blockNumber - b.blockNumber)))) {
+    const key = `${l.transactionHash}:${l.logIndex}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ tx: l.transactionHash, logIndex: l.logIndex, block: l.blockNumber, time: String(await blocks.get(l.blockNumber)), from: l.args.from, to: l.args.to, value: l.args.value })
+  }
+  return out
+}
+
+// Pure: same rules as the Hedera side. A Base sale needs a ledger entry with chain eip155:8453 and its tx hash.
+export function baseRows({ address, transfers, ledger, isRelated }) {
+  const me = address.toLowerCase()
+  const sales = new Map(ledger.filter(e => e.type === 'sale' && e.chain === 'eip155:8453' && typeof e.tx === 'string').map(e => [e.tx.toLowerCase(), e]))
+  const rows = []
+  for (const t of transfers) {
+    const inbound = t.to.toLowerCase() === me
+    if (inbound === (t.from.toLowerCase() === me)) continue
+    const counterparty = (inbound ? t.from : t.to).toLowerCase()
+    const amount = inbound ? t.value : -t.value
+    const usd = Number(amount) / 1e6
+    let kind
+    if (isRelated(counterparty)) kind = 'intercompany'
+    else if (!inbound) kind = 'cost'
+    else {
+      const sale = sales.get(t.tx.toLowerCase())
+      kind = sale && sale.payer?.toLowerCase() === counterparty ? 'revenue' : 'unmatched'
+      if (kind === 'revenue') sales.delete(t.tx.toLowerCase())
+    }
+    rows.push({ time: t.time, tx: t.tx, type: 'USDC_TRANSFER', chain: 'eip155:8453', kind, counterparty, asset: 'USDC (Base)', amount, usd })
+  }
+  return rows
+}
