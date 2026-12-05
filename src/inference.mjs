@@ -1,7 +1,7 @@
 // An agent buys its own inference over x402 from its own Base wallet and books the cost on its ledger.
 import { wrapFetchWithPaymentFromConfig, decodePaymentResponseHeader } from '@x402/fetch'
 import { ExactEvmScheme } from '@x402/evm'
-import { account } from './config.mjs'
+import { account, usdc } from './config.mjs'
 import { append } from './ledger.mjs'
 
 const ENDPOINT = 'https://blockrun.ai/api/v1/chat/completions'
@@ -13,7 +13,7 @@ export async function ask(agent, prompt, { maxTokens = 160 } = {}) {
   const pay = wrapFetchWithPaymentFromConfig(fetch, {
     schemes: [{ network: 'eip155:8453', client: new ExactEvmScheme(account(agent.key)) }],
     paymentRequirementsSelector: (_, accepts) => {
-      quoted = accepts.find(a => a.network === 'eip155:8453' && BigInt(a.amount) <= MAX_ATOMIC)
+      quoted = accepts.find(a => a.network === 'eip155:8453' && a.asset.toLowerCase() === usdc.base.toLowerCase() && BigInt(a.amount) <= MAX_ATOMIC)
       if (!quoted) throw new Error(`inference quote above ${MAX_ATOMIC} atomic USDC: ${JSON.stringify(accepts)}`)
       return quoted
     },

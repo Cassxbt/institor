@@ -12,8 +12,12 @@ export const ens = {
   mockUsdc: '0x240b0316df57887dbbe58b586508b19e633a14aa',
 }
 
-// Wallets the builder used to fund the fleet. Pinned rather than derived, so no lineage rule can drop them.
-export const builderWallets = ['0.0.10977535']
+// Wallets the builder used to fund the fleet, pinned rather than derived so no lineage rule can drop them:
+// the HashPack account that seeded the parent on Hedera, and the wallet that sent the parent USDC on Base.
+export const builderWallets = { hedera: ['0.0.10977535'], evm: ['0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9'] }
+
+// First Base block that can hold fleet activity (the agents were funded at 66402422).
+export const BASE_GENESIS_BLOCK = 66_402_000n
 
 export const chains = { sepolia: 11155111, base: 8453, hedera: 295 }
 

@@ -1,27 +1,32 @@
 import { createPublicClient, http } from 'viem'
 import { sepolia } from 'viem/chains'
-import { SEPOLIA_RPC, builderWallets, chains, fleet } from '../config.mjs'
-import { accounts, mirrorOrNull as get } from '../hedera.mjs'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet } from '../config.mjs'
+import { accounts, evmAddress, mirrorOrNull as get } from '../hedera.mjs'
 import { read } from '../ledger.mjs'
 import { ownedAccounts } from '../ens/read.mjs'
 import { buildBooks, usdPerHbar } from './books.mjs'
+import { baseRows, usdcTransfers } from './base.mjs'
 import { createLineage } from './lineage.mjs'
 
 const isSystem = id => Number(id.split('.')[2]) <= 1000
+const FLEET_ROLES = [fleet.parent.key, ...fleet.agents.map(a => a.key)]
 
-export const pinnedRoots = () => new Set([...Object.values(accounts), ...builderWallets])
+export const pinnedRoots = () => new Set([...Object.values(accounts), ...builderWallets.hedera])
+export const pinnedEvm = () => new Set([...FLEET_ROLES.map(r => evmAddress(r).toLowerCase()), ...builderWallets.evm])
 
-// An agent's Hedera scope is whatever its ENS name lists under accounts[295] with a verifying consent.
-export async function hederaScope(label) {
+// An agent's scope is whatever its ENS name lists under accounts[295] and accounts[8453] with a
+// consent proof that verifies. Hedera entries are EVM aliases, resolved to account ids on the mirror.
+export async function scopeOf(label) {
   const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
-  const listed = await ownedAccounts(client, `${label}.${fleet.parent.name}`, chains.hedera)
+  const name = `${label}.${fleet.parent.name}`
+  const [hedera, base] = await Promise.all([ownedAccounts(client, name, chains.hedera), ownedAccounts(client, name, chains.base)])
   const ids = []
-  for (const { account, verified } of listed) {
+  for (const { account, verified } of hedera) {
     if (!verified) continue
     const a = await get(`/accounts/${account}?transactions=false`)
     if (a) ids.push(a.account)
   }
-  return ids
+  return { hedera: ids, base: base.filter(a => a.verified).map(a => a.account) }
 }
 
 export async function transactionsOf(account) {
@@ -47,19 +52,53 @@ export function rateLookup() {
 }
 
 export async function booksOf(label) {
-  const [account] = await hederaScope(label)
-  if (!account) throw new Error(`${label}.${fleet.parent.name} lists no verified Hedera account`)
+  const scope = await scopeOf(label)
+  if (!scope.hedera.length) throw new Error(`${label}.${fleet.parent.name} lists no verified Hedera account`)
   const roots = pinnedRoots()
+  const evmRoots = pinnedEvm()
   const lineage = createLineage(get)
-  const [txs, ledger] = await Promise.all([transactionsOf(account), read(label)])
+  const ledger = await read(label)
   const rate = rateLookup()
-  const rates = new Map(await Promise.all(txs.map(async t => [t.consensus_timestamp, await rate(t.consensus_timestamp)])))
-
-  const counterparties = new Set()
-  for (const t of txs) for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])]) if (!isSystem(e.account) && e.account !== account) counterparties.add(e.account)
+  const rows = []
+  const malformed = []
   const traces = {}
-  for (const a of counterparties) traces[a] = await lineage.trace(a, roots)
 
-  const books = buildBooks({ agent: account, txs, ledger, isRelated: a => Boolean(traces[a]?.related), rateAt: ts => rates.get(ts) })
-  return { label, account, ...books, ledger, roots: [...roots], traces }
+  for (const account of scope.hedera) {
+    const txs = await transactionsOf(account)
+    const rates = new Map(await Promise.all(txs.map(async t => [t.consensus_timestamp, await rate(t.consensus_timestamp)])))
+    const counterparties = new Set()
+    for (const t of txs)
+      for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
+        if (!isSystem(e.account) && !scope.hedera.includes(e.account)) counterparties.add(e.account)
+    await Promise.all([...counterparties].map(async a => (traces[a] = await lineage.trace(a, roots))))
+    const books = buildBooks({ agent: account, txs, ledger, isRelated: a => Boolean(traces[a]?.related), rateAt: ts => rates.get(ts) })
+    rows.push(...books.rows.map(r => ({ ...r, chain: 'hedera:mainnet', account })))
+    malformed.push(...books.malformed)
+  }
+  for (const address of scope.base) {
+    const transfers = await usdcTransfers(address, BASE_GENESIS_BLOCK)
+    rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }).map(r => ({ ...r, account: address })))
+  }
+  rows.sort((a, b) => Number(a.time) - Number(b.time))
+
+  const sum = predicate => rows.filter(predicate).reduce((a, r) => a + r.usd, 0)
+  const revenueUsd = sum(r => r.kind === 'revenue')
+  const costUsd = 0 - sum(r => r.kind === 'cost')
+  return {
+    label,
+    scope,
+    rows,
+    malformed: [...new Set(malformed)],
+    ledger,
+    roots: [...roots, ...evmRoots],
+    traces,
+    totals: {
+      revenueUsd,
+      costUsd,
+      netUsd: revenueUsd - costUsd,
+      intercompanyInUsd: sum(r => r.kind === 'intercompany' && r.amount > 0n),
+      intercompanyOutUsd: 0 - sum(r => r.kind === 'intercompany' && r.amount < 0n),
+      unmatchedUsd: sum(r => r.kind === 'unmatched'),
+    },
+  }
 }

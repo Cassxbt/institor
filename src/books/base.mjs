@@ -37,7 +37,9 @@ export function baseRows({ address, transfers, ledger, isRelated }) {
   const me = address.toLowerCase()
   const sales = new Map(ledger.filter(e => e.type === 'sale' && e.chain === 'eip155:8453' && typeof e.tx === 'string').map(e => [e.tx.toLowerCase(), e]))
   const rows = []
+  const costs = new Map(ledger.filter(e => e.type === 'cost' && e.chain === 'eip155:8453' && typeof e.tx === 'string').map(e => [e.tx.toLowerCase(), e]))
   for (const t of transfers) {
+    if (t.value === 0n) continue
     const inbound = t.to.toLowerCase() === me
     if (inbound === (t.from.toLowerCase() === me)) continue
     const counterparty = (inbound ? t.from : t.to).toLowerCase()
@@ -51,7 +53,9 @@ export function baseRows({ address, transfers, ledger, isRelated }) {
       kind = sale && sale.payer?.toLowerCase() === counterparty ? 'revenue' : 'unmatched'
       if (kind === 'revenue') sales.delete(t.tx.toLowerCase())
     }
-    rows.push({ time: t.time, tx: t.tx, type: 'USDC_TRANSFER', chain: 'eip155:8453', kind, counterparty, asset: 'USDC (Base)', amount, usd })
+    const cost = kind === 'cost' ? costs.get(t.tx.toLowerCase()) : undefined
+    const note = cost ? `${cost.what} from ${cost.vendor}, ledger #${cost.sequence}` : kind === 'cost' ? 'no matching cost entry' : undefined
+    rows.push({ time: t.time, tx: t.tx, type: 'USDC_TRANSFER', chain: 'eip155:8453', kind, counterparty, asset: 'USDC (Base)', amount, usd, note })
   }
   return rows
 }
