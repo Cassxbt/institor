@@ -128,11 +128,33 @@ function normalizeServicePath(raw) {
   return decoded.replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase() || '/'
 }
 
+const LEDGER_TIMEOUT_MS = 8_000
+
 export function createApp({
   readStatus = name => ens.getEnsText({ name: normalize(name), key: 'agent-status' }),
   facilitator = new HTTPFacilitatorClient({ url: FACILITATOR }),
+  writeLedger = append,
+  ledgerTimeoutMs = LEDGER_TIMEOUT_MS,
+  runService = (s, c, agent) => s.run(c, agent),
 } = {}) {
   const statusCache = ttlCache(MINUTE, 10)
+  // Await the ledger write up to ledgerTimeoutMs so a receipt is not dropped by waitUntil, without
+  // holding the buyer's HTTP response open indefinitely if consensus is slow.
+  async function recordBounded(agent, entry) {
+    let timer
+    const write = writeLedger(agent, entry).catch(e => console.error('ledger append failed', JSON.stringify(entry), e.message))
+    await Promise.race([
+      write,
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          console.error('ledger append timed out', JSON.stringify(entry))
+          resolve()
+        }, ledgerTimeoutMs)
+      }),
+    ])
+    clearTimeout(timer)
+  }
+
   const resourceServer = new x402ResourceServer(facilitator)
     .register(NETWORK, new ExactHederaScheme())
     .onAfterSettle(async ({ result, requirements, transportContext }) => {
@@ -145,17 +167,16 @@ export function createApp({
         return
       }
       const query = new URL(request.adapter.getUrl()).search
-      const entry = {
-        type: 'sale',
-        service: service.id,
+      const c = request.adapter?.c
+      if (!c) return
+      c.set('settlement', {
+        service,
         tx: result.transaction,
         payer: result.payer,
         asset: requirements.asset,
         amount: requirements.amount,
         req: createHash('sha256').update(request.path + query).digest('hex'),
-      }
-      // After the response: a slow ledger write must never hold up a buyer who has already paid.
-      waitUntil(record(agentOf(service), entry))
+      })
     })
 
   const app = new Hono()
@@ -230,7 +251,43 @@ export function createApp({
     app.use(path, paymentMiddleware({ [`GET ${path}`]: routes[`GET ${path}`] }, resourceServer))
   }
 
-  for (const [path, s] of Object.entries(services)) app.get(path, async c => c.json(await s.run(c, agentOf(s))))
+  for (const [path, s] of Object.entries(services))
+    app.get(path, async c => {
+      const settled = c.get('settlement')
+      const agent = agentOf(settled?.service ?? s)
+      let body
+      try {
+        body = JSON.stringify(await runService(s, c, agent))
+      } catch (e) {
+        if (settled) {
+          await recordBounded(agent, {
+            type: 'failed',
+            service: settled.service.id,
+            tx: settled.tx,
+            payer: settled.payer,
+            asset: settled.asset,
+            amount: settled.amount,
+            req: settled.req,
+            reason: e?.message ?? String(e),
+          })
+          return c.json({ error: 'service failed after settlement', tx: settled.tx }, 502)
+        }
+        return c.json({ error: 'service failed' }, 502)
+      }
+      if (settled) {
+        await recordBounded(agent, {
+          type: 'sale',
+          service: settled.service.id,
+          tx: settled.tx,
+          payer: settled.payer,
+          asset: settled.asset,
+          amount: settled.amount,
+          req: settled.req,
+          result: createHash('sha256').update(body).digest('hex'),
+        })
+      }
+      return c.body(body, 200, { 'content-type': 'application/json' })
+    })
 
   return app
 }

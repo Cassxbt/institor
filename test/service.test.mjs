@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createApp } from '../src/index.mjs'
@@ -11,6 +12,13 @@ const stubFacilitator = () => ({
   verify: async () => ({ isValid: true, payer: '0.0.5555555' }),
   settle: async () => ({ success: true, payer: '0.0.5555555', transaction: '0.0.10571514@1796470000.000000001', network: 'hedera:mainnet' }),
 })
+
+async function paidRequest(app, path) {
+  const challenge = await app.fetch(new Request(`http://localhost${path}`))
+  const reqd = JSON.parse(Buffer.from(challenge.headers.get('payment-required'), 'base64').toString())
+  const sig = Buffer.from(JSON.stringify({ x402Version: 2, resource: reqd.resource, accepted: reqd.accepts[0], payload: { transaction: 'dGVzdA==' } })).toString('base64')
+  return app.fetch(new Request(`http://localhost${path}`, { headers: { 'payment-signature': sig } }))
+}
 
 test('non-canonical service paths return 404 without a payment challenge', async () => {
   const app = createApp({ readStatus: async () => 'insolvent', facilitator: stubFacilitator() })
@@ -31,4 +39,66 @@ test('canonical service path obeys the ENS gate and challenges when solvent', as
   const closed = await insolvent.fetch(new Request('http://localhost/scout/read'))
   assert.equal(closed.status, 410)
   assert.equal(closed.headers.get('payment-required'), null)
+})
+
+test('sale entry is written and awaited after delivery with the response sha256', async () => {
+  const written = []
+  let ledgerDone = false
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    runService: async () => ({ ok: true, verdict: 'agree' }),
+    writeLedger: async (agent, entry) => {
+      await new Promise(r => setTimeout(r, 25))
+      ledgerDone = true
+      written.push({ agent: agent.label, entry })
+    },
+  })
+  const res = await paidRequest(app, '/scout/read')
+  assert.equal(res.status, 200)
+  assert.equal(ledgerDone, true)
+  const body = await res.text()
+  assert.equal(written.length, 1)
+  assert.equal(written[0].agent, 'scout')
+  assert.equal(written[0].entry.type, 'sale')
+  assert.equal(written[0].entry.tx, '0.0.10571514@1796470000.000000001')
+  assert.equal(written[0].entry.payer, '0.0.5555555')
+  assert.equal(written[0].entry.result, createHash('sha256').update(body).digest('hex'))
+})
+
+test('slow ledger write is bounded so the paid response still goes out', async () => {
+  let release
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    runService: async () => ({ ok: true }),
+    ledgerTimeoutMs: 30,
+    writeLedger: () => new Promise(r => (release = r)),
+  })
+  const start = Date.now()
+  const res = await paidRequest(app, '/scout/read')
+  const elapsed = Date.now() - start
+  release()
+  assert.equal(res.status, 200)
+  assert.ok(elapsed < 500, `response waited ${elapsed} ms`)
+})
+
+test('handler failure after settlement logs a failed entry and returns 502 with the settlement tx', async () => {
+  const written = []
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    runService: async () => { throw new Error('rpc down') },
+    writeLedger: async (agent, entry) => written.push({ agent: agent.label, entry }),
+  })
+  const res = await paidRequest(app, '/scout/read')
+  assert.equal(res.status, 502)
+  const json = await res.json()
+  assert.equal(json.tx, '0.0.10571514@1796470000.000000001')
+  assert.equal(written.length, 1)
+  assert.equal(written[0].entry.type, 'failed')
+  assert.equal(written[0].entry.tx, '0.0.10571514@1796470000.000000001')
+  assert.equal(written[0].entry.payer, '0.0.5555555')
+  assert.equal(written[0].entry.amount, '20000000')
+  assert.equal(written[0].entry.reason, 'rpc down')
 })
