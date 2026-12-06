@@ -137,13 +137,16 @@ export function createApp({
   ledgerTimeoutMs = LEDGER_TIMEOUT_MS,
   runService = (s, c, agent) => s.run(c, agent),
   readMarket = () => scoutRead(),
+  keepAlive = waitUntil,
 } = {}) {
   const statusCache = ttlCache(MINUTE, 10)
-  // Await the ledger write up to ledgerTimeoutMs so a receipt is not dropped by waitUntil, without
-  // holding the buyer's HTTP response open indefinitely if consensus is slow.
+  // Wait up to ledgerTimeoutMs for the receipt, so the buyer is not held open by slow consensus, and keep
+  // the function alive until the write finishes: a write still queued behind another one when the
+  // response goes out would otherwise be frozen with the function and lost.
   async function recordBounded(agent, entry) {
     let timer
     const write = writeLedger(agent, entry).catch(e => console.error('ledger append failed', JSON.stringify(entry), e.message))
+    keepAlive(write)
     await Promise.race([
       write,
       new Promise(resolve => {

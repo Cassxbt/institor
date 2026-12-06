@@ -83,6 +83,27 @@ test('slow ledger write is bounded so the paid response still goes out', async (
   assert.ok(elapsed < 500, `response waited ${elapsed} ms`)
 })
 
+test('a sale write that outlasts the bound is kept alive past the response, not dropped', async () => {
+  let release
+  const kept = []
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    runService: async () => ({ ok: true }),
+    ledgerTimeoutMs: 30,
+    writeLedger: () => new Promise(r => (release = r)),
+    keepAlive: p => kept.push(p),
+  })
+  const res = await paidRequest(app, '/scout/read')
+  assert.equal(res.status, 200)
+  assert.equal(kept.length, 1)
+  let settled = false
+  kept[0].then(() => (settled = true))
+  release()
+  await kept[0]
+  assert.equal(settled, true)
+})
+
 test('handler failure after settlement logs a failed entry and returns 502 with the settlement tx', async () => {
   const written = []
   const app = createApp({
