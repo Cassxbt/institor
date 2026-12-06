@@ -38,10 +38,25 @@ export async function usdcTransfers(address, fromBlock, client = createPublicCli
   return out
 }
 
+const isBaseUsdc = asset => typeof asset === 'string' && (asset.toLowerCase() === 'usdc' || asset.toLowerCase() === usdc.base.toLowerCase())
+
 // Pure: same rules as the Hedera side. A Base sale needs a ledger entry with chain eip155:8453 and its tx hash.
-export function baseRows({ address, transfers, ledger, isRelated }) {
+export function baseRows({ address, transfers, ledger, isRelated, malformed = [] }) {
   const me = address.toLowerCase()
-  const sales = new Map(ledger.filter(e => e.type === 'sale' && e.chain === 'eip155:8453' && typeof e.tx === 'string').map(e => [e.tx.toLowerCase(), e]))
+  const sales = new Map()
+  for (const e of ledger.filter(e => e.type === 'sale' && e.chain === 'eip155:8453')) {
+    const hasFields = typeof e.tx === 'string' && e.tx && typeof e.payer === 'string' && e.payer && typeof e.asset === 'string' && e.asset && e.amount != null && String(e.amount) !== ''
+    if (!hasFields) {
+      malformed.push(e)
+      continue
+    }
+    const key = e.tx.toLowerCase()
+    if (sales.has(key)) {
+      malformed.push(e)
+      continue
+    }
+    sales.set(key, e)
+  }
   const rows = []
   const costs = new Map(ledger.filter(e => e.type === 'cost' && e.chain === 'eip155:8453' && typeof e.tx === 'string').map(e => [e.tx.toLowerCase(), e]))
   for (const t of transfers) {
@@ -56,12 +71,13 @@ export function baseRows({ address, transfers, ledger, isRelated }) {
     else if (!inbound) kind = 'cost'
     else {
       const sale = sales.get(t.tx.toLowerCase())
-      kind = sale && sale.payer?.toLowerCase() === counterparty && String(sale.amount) === String(t.value) ? 'revenue' : 'unmatched'
+      kind = sale && sale.payer.toLowerCase() === counterparty && isBaseUsdc(sale.asset) && String(sale.amount) === String(t.value) ? 'revenue' : 'unmatched'
       if (kind === 'revenue') sales.delete(t.tx.toLowerCase())
     }
     const cost = kind === 'cost' ? costs.get(t.tx.toLowerCase()) : undefined
     const note = cost ? `${cost.what} from ${cost.vendor}, ledger #${cost.sequence}` : kind === 'cost' ? 'no matching cost entry' : undefined
     rows.push({ time: t.time, tx: t.tx, type: 'USDC_TRANSFER', chain: 'eip155:8453', kind, counterparty, asset: 'USDC (Base)', amount, usd, note })
   }
+  Object.defineProperty(rows, 'malformed', { value: malformed })
   return rows
 }

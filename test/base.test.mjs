@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { baseRows, usdcTransfers } from '../src/books/base.mjs'
+import { usdc } from '../src/config.mjs'
 
 const CENSOR = '0x690932b5EC8c7A6078e3d106a1F90D3742B0B788'
 const PARENT = '0xba9471bd0ead852afd9c573f656645df24c1f46a'
@@ -22,7 +23,7 @@ test('censor on Base: capital from the parent is intercompany, the BlockRun paym
 test('a Base sale counts as revenue only with a matching ledger entry from an unrelated payer, once', () => {
   const buyer = '0x1111111111111111111111111111111111111111'
   const sale = { tx: '0xaa', time: '3', from: buyer, to: CENSOR, value: 20000n }
-  const entry = { type: 'sale', chain: 'eip155:8453', tx: '0xAA', payer: buyer, amount: '20000' }
+  const entry = { type: 'sale', chain: 'eip155:8453', tx: '0xAA', payer: buyer, asset: 'usdc', amount: '20000' }
   assert.equal(baseRows({ address: CENSOR, transfers: [sale], ledger: [entry], isRelated })[0].kind, 'revenue')
   assert.equal(baseRows({ address: CENSOR, transfers: [sale], ledger: [], isRelated })[0].kind, 'unmatched')
   const fromBuilder = { ...sale, from: '0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9' }
@@ -61,4 +62,26 @@ test('usdcTransfers fetches many windows concurrently (up to 4) and preserves bl
     const prev = rows[i - 1], cur = rows[i]
     assert.ok(prev.block < cur.block || (prev.block === cur.block && prev.logIndex < cur.logIndex))
   }
+})
+
+test('Base sale receipts require Base USDC asset and flag entries missing fields as malformed', () => {
+  const buyer = '0x1111111111111111111111111111111111111111'
+  const transfer = { tx: '0xbb', time: '4', from: buyer, to: CENSOR, value: 50000n }
+
+  const wrongAsset = baseRows({ address: CENSOR, transfers: [transfer], ledger: [{ type: 'sale', chain: 'eip155:8453', tx: '0xbb', payer: buyer, asset: 'not-usdc', amount: '50000' }], isRelated })
+  assert.equal(wrongAsset[0].kind, 'unmatched')
+
+  const byAddress = baseRows({ address: CENSOR, transfers: [transfer], ledger: [{ type: 'sale', chain: 'eip155:8453', tx: '0xbb', payer: buyer, asset: usdc.base.toLowerCase(), amount: '50000' }], isRelated })
+  assert.equal(byAddress[0].kind, 'revenue')
+
+  const malformed = []
+  const missing = [
+    { type: 'sale', chain: 'eip155:8453', tx: '0xbb', asset: 'usdc', amount: '50000' },
+    { type: 'sale', chain: 'eip155:8453', tx: '0xbb', payer: buyer, amount: '50000' },
+    { type: 'sale', chain: 'eip155:8453', tx: '0xbb', payer: buyer, asset: 'usdc' },
+  ]
+  const rows = baseRows({ address: CENSOR, transfers: [transfer], ledger: missing, isRelated, malformed })
+  assert.equal(rows[0].kind, 'unmatched')
+  assert.equal(malformed.length, 3)
+  assert.equal(rows.malformed.length, 3)
 })

@@ -90,7 +90,7 @@ export async function booksOf(label) {
   }
   for (const address of scope.base) {
     const transfers = await usdcTransfers(address, BASE_GENESIS_BLOCK)
-    rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }).map(r => ({ ...r, account: address })))
+    rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()), malformed }).map(r => ({ ...r, account: address })))
   }
   rows.sort((a, b) => Number(a.time) - Number(b.time))
 
