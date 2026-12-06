@@ -124,20 +124,82 @@ const amountOf = r => {
   return isUsdc ? `${(n / 1e6).toFixed(4)} USDC` : `${(n / 1e8).toFixed(4)} ℏ`
 }
 
+const normTx = id => {
+  const s = String(id ?? '').trim()
+  const m = /^(\d+\.\d+\.\d+)[@-](\d+)[.-](\d+)$/.exec(s)
+  return m ? `${m[1]}-${m[2]}-${m[3].padStart(9, '0')}` : s.toLowerCase()
+}
+
 const logicalParentEntries = entries => {
-  const seenShutdown = new Set()
-  const seenSweepOp = new Set()
-  return (entries ?? []).filter(e => {
-    if (e?.type === 'shutdown') {
-      if (seenShutdown.has(e.agent)) return false
-      seenShutdown.add(e.agent)
-    } else if (e?.type === 'sweep' && !e.partial && e.op_id) {
-      const key = `${e.agent}:${e.op_id}`
-      if (seenSweepOp.has(key)) return false
-      seenSweepOp.add(key)
+  const out = []
+  const shutdownAgents = new Set()
+  const seenSweepOps = new Set()
+  const seenPartialOps = new Set()
+  const covered = new Map()
+  const bagOf = agent => {
+    let bag = covered.get(agent)
+    if (!bag) {
+      bag = { hedera: new Set(), tokens: new Set(), base: new Set(), restricted: new Set() }
+      covered.set(agent, bag)
     }
-    return true
-  })
+    return bag
+  }
+  const addReceipts = (bag, e) => {
+    for (const tx of [e.hedera_sweep, ...(e.hedera_sweeps ?? [])]) if (tx) bag.hedera.add(normTx(tx))
+    for (const t of e.token_sweeps ?? []) if (t?.token && t?.tx) bag.tokens.add(`${t.token}:${normTx(t.tx)}`)
+    for (const tx of [e.base_sweep, ...(e.base_sweeps ?? [])]) if (tx) bag.base.add(normTx(tx))
+    for (const t of e.restricted_tokens ?? []) if (t?.token) bag.restricted.add(t.token)
+  }
+  const isCoveredBy = (bag, e) => {
+    const hTxs = [e.hedera_sweep, ...(e.hedera_sweeps ?? [])].filter(Boolean).map(normTx)
+    const tKeys = (e.token_sweeps ?? []).filter(t => t?.token && t?.tx).map(t => `${t.token}:${normTx(t.tx)}`)
+    const bTxs = [e.base_sweep, ...(e.base_sweeps ?? [])].filter(Boolean).map(normTx)
+    const rToks = (e.restricted_tokens ?? []).filter(t => t?.token).map(t => t.token)
+    const hasReceipts = hTxs.length + tKeys.length + bTxs.length + rToks.length > 0
+    return (
+      !e.failed_tokens?.length &&
+      hasReceipts &&
+      hTxs.every(x => bag.hedera.has(x)) &&
+      tKeys.every(x => bag.tokens.has(x)) &&
+      bTxs.every(x => bag.base.has(x)) &&
+      rToks.every(x => bag.restricted.has(x))
+    )
+  }
+  for (const e of entries ?? []) {
+    if (e?.type === 'shutdown') {
+      if (shutdownAgents.has(e.agent)) continue
+      shutdownAgents.add(e.agent)
+      addReceipts(bagOf(e.agent), e)
+      out.push(e)
+      continue
+    }
+    if (e?.type === 'sweep' && e.partial) {
+      const bag = bagOf(e.agent)
+      if (e.op_id) {
+        const key = `${e.agent}:${e.op_id}`
+        if (seenPartialOps.has(key)) continue
+        seenPartialOps.add(key)
+      }
+      if (shutdownAgents.has(e.agent) && isCoveredBy(bag, e)) continue
+      addReceipts(bag, e)
+      out.push(e)
+      continue
+    }
+    if (e?.type === 'sweep' && !e.partial) {
+      if (e.op_id) {
+        const key = `${e.agent}:${e.op_id}`
+        if (seenSweepOps.has(key)) continue
+        seenSweepOps.add(key)
+      }
+      const bag = bagOf(e.agent)
+      if (isCoveredBy(bag, e)) continue
+      addReceipts(bag, e)
+      out.push(e)
+      continue
+    }
+    out.push(e)
+  }
+  return out
 }
 
 const describe = e =>
@@ -278,7 +340,17 @@ function testAgentCard(agent, b, parent) {
     if (Array.isArray(shutdown.ens) && shutdown.ens.length) {
       facts.push(el('dt', {}, 'ENS tx'), el('dd', {}, ...shutdown.ens.flatMap((h, i) => (i ? [' · ', ext(sepoliaTx(h), `${short(h)} ↗`)] : [ext(sepoliaTx(h), `${short(h)} ↗`)]))))
     }
-    if (shutdown.hedera_sweep) facts.push(el('dt', {}, 'Sweep'), el('dd', {}, ext(hederaTxId(shutdown.hedera_sweep), `${shutdown.hedera_sweep} ↗`)))
+    const hbarTxs = shutdown.hedera_sweeps?.length ? shutdown.hedera_sweeps : (shutdown.hedera_sweep ? [shutdown.hedera_sweep] : [])
+    if (hbarTxs.length) {
+      facts.push(el('dt', {}, 'Sweep'), el('dd', {}, ...hbarTxs.flatMap((tx, i) => (i ? [' · ', ext(hederaTxId(tx), `${tx} ↗`)] : [ext(hederaTxId(tx), `${tx} ↗`)]))))
+    }
+    if (Array.isArray(shutdown.token_sweeps) && shutdown.token_sweeps.length) {
+      facts.push(el('dt', {}, 'HTS sweeps'), el('dd', {}, ...shutdown.token_sweeps.flatMap((t, i) => (i ? [' · ', ext(hederaTxId(t.tx), `${t.token} ↗`)] : [ext(hederaTxId(t.tx), `${t.token} ↗`)]))))
+    }
+    const baseTxs = shutdown.base_sweeps?.length ? shutdown.base_sweeps : (shutdown.base_sweep ? [shutdown.base_sweep] : [])
+    if (baseTxs.length) {
+      facts.push(el('dt', {}, 'Base sweep'), el('dd', {}, ...baseTxs.flatMap((h, i) => (i ? [' · ', ext(basescan.tx(h), `${short(h)} ↗`)] : [ext(basescan.tx(h), `${short(h)} ↗`)]))))
+    }
     if (shutdown.at) facts.push(el('dt', {}, 'Statement'), el('dd', {}, ext(hashscan.tx(shutdown.at), `parent ledger #${shutdown.sequence} ↗`)))
   }
 
@@ -350,7 +422,7 @@ function timeline(parent) {
   const link = document.getElementById('ledger-link')
   link.href = hashscan.topic(parent.ledger)
   document.getElementById('timeline').replaceChildren(
-    ...[...parent.entries].filter(e => e.type !== 'note').reverse().map((e, k) =>
+    ...logicalParentEntries(parent.entries).filter(e => e.type !== 'note').reverse().map((e, k) =>
       el('li', { class: `t-${e.type} reveal`, style: `--i:${Math.min(k, 6)}` }, el('div', { class: 'meta' }, `#${e.sequence} · ${e.at ? when(e.at) : ''}`), e.at ? el('a', { class: 'body', href: hashscan.tx(e.at), target: '_blank', rel: 'noopener' }, ...describe(e)) : el('div', { class: 'body' }, ...describe(e))),
     ),
   )

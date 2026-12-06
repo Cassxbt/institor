@@ -17,7 +17,8 @@ export function append(agent, entry, attempts = 4) {
       try {
         return await submit(agent, entry)
       } catch (e) {
-        if (i >= attempts || /too large/.test(e.message)) throw e
+        // Never blindly resubmit with a fresh TransactionId once a consensus node already accepted the tx (e.tx set).
+        if (i >= attempts || e?.tx || /too large/.test(e?.message ?? '')) throw e
         await new Promise(r => setTimeout(r, 2000 * 2 ** (i - 1)))
       }
     }
@@ -38,7 +39,7 @@ async function submit(agent, entry) {
       const receipt = await tx.getReceipt(c)
       return { status: receipt.status.toString(), sequence: Number(receipt.topicSequenceNumber), tx: tx.transactionId.toString() }
     } catch (e) {
-      e.tx = tx.transactionId.toString()
+      if (e && typeof e === 'object') e.tx = tx.transactionId.toString()
       throw e
     }
   } finally {
