@@ -9,8 +9,19 @@ export const ledgerOf = label => ledgers[label]
 // Writes from one account go out one at a time, in order: a sale and its inference cost never race,
 // and a slow consensus round (writes take up to ~13 s) cannot reorder them.
 const queues = new Map()
-export function append(agent, entry) {
-  const run = (queues.get(agent.label) ?? Promise.resolve()).then(() => submit(agent, entry))
+// A submission can time out reaching a node (seen from GitHub's runners); each retry picks fresh nodes.
+export function append(agent, entry, attempts = 4) {
+  const withRetry = async () => {
+    for (let i = 1; ; i++) {
+      try {
+        return await submit(agent, entry)
+      } catch (e) {
+        if (i >= attempts || /too large/.test(e.message)) throw e
+        await new Promise(r => setTimeout(r, 2000 * 2 ** (i - 1)))
+      }
+    }
+  }
+  const run = (queues.get(agent.label) ?? Promise.resolve()).then(withRetry)
   queues.set(agent.label, run.catch(() => {}))
   return run
 }

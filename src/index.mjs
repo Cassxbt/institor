@@ -45,15 +45,8 @@ const statuses = ttlCache(MINUTE, 10)
 const agentOf = s => fleet.agents.find(a => a.key === s.agent)
 const ensName = agent => `${agent.label}.${fleet.parent.name}`
 
-async function appendWithRetry(agent, entry, attempts = 3) {
-  for (let i = 1; i <= attempts; i++) {
-    try {
-      return await append(agent, entry)
-    } catch (e) {
-      if (i === attempts) console.error('ledger append failed', JSON.stringify(entry), e)
-      else await new Promise(r => setTimeout(r, 1000 * i))
-    }
-  }
+function record(agent, entry) {
+  return append(agent, entry).catch(e => console.error('ledger append failed', JSON.stringify(entry), e.message))
 }
 
 // The agent buys its own inference for the note. If it cannot (no float, vendor down), the product
@@ -61,7 +54,7 @@ async function appendWithRetry(agent, entry, attempts = 3) {
 async function note(agent, prompt) {
   try {
     const r = await Promise.race([ask(agent, prompt), new Promise((_, reject) => setTimeout(() => reject(new Error('inference timed out')), NOTE_TIMEOUT_MS))])
-    waitUntil(appendWithRetry(agent, r.cost))
+    waitUntil(record(agent, r.cost))
     return { text: r.text, paidBy: ensName(agent), cost: { usdc: Number(r.cost.amount) / 1e6, tx: r.cost.tx, chain: r.cost.chain } }
   } catch (e) {
     console.error('inference skipped', e.message)
@@ -128,7 +121,7 @@ const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: F
       req: createHash('sha256').update(request.path + query).digest('hex'),
     }
     // After the response: a slow ledger write must never hold up a buyer who has already paid.
-    waitUntil(appendWithRetry(agentOf(service), entry))
+    waitUntil(record(agentOf(service), entry))
   })
 
 const routes = Object.fromEntries(
