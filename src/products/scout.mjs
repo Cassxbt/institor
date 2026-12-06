@@ -23,7 +23,7 @@ export function poolPriceUsd(sqrtPriceX96, decimals0, decimals1) {
 
 export function assess({ poolUsd, oracle, now }) {
   if (!(Number.isFinite(poolUsd) && poolUsd > 0)) return { verdict: 'pool invalid' }
-  if (!(oracle.answer > 0) || !oracle.updatedAt || oracle.updatedAt > now) return { verdict: 'oracle invalid' }
+  if (!(Number.isFinite(oracle.answer) && oracle.answer > 0) || !oracle.updatedAt || oracle.updatedAt > now) return { verdict: 'oracle invalid' }
   const ageSeconds = now - oracle.updatedAt
   const divergenceBps = ((poolUsd - oracle.answer) / oracle.answer) * 10_000
   const verdict = ageSeconds > oracle.heartbeat + STALE_MARGIN ? 'oracle stale' : Math.abs(divergenceBps) > DIVERGENCE_BPS ? 'diverged' : 'agree'

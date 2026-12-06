@@ -16,7 +16,9 @@ test('agreement, divergence and a stale oracle are told apart', () => {
 })
 
 test('an unusable oracle answer is never treated as agreement', () => {
-  assert.equal(assess({ poolUsd: 0.04845, oracle: { ...fresh, answer: 0 }, now: 1100 }).verdict, 'oracle invalid')
+  for (const answer of [0, -1, NaN, Infinity, -Infinity]) {
+    assert.equal(assess({ poolUsd: 0.04845, oracle: { ...fresh, answer }, now: 1100 }).verdict, 'oracle invalid')
+  }
   assert.equal(assess({ poolUsd: 0.04845, oracle: { ...fresh, updatedAt: 2000 }, now: 1100 }).verdict, 'oracle invalid')
 })
 
