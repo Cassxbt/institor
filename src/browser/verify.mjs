@@ -4,7 +4,7 @@
 import { createPublicClient, http } from 'viem'
 import { sepolia, base } from 'viem/chains'
 import { normalize } from 'viem/ens'
-import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, hederaAccounts } from '../config.mjs'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, hederaAccounts, usdc } from '../config.mjs'
 import { buildBooks, usdPerHbar } from '../books/books.mjs'
 import { baseRows, usdcTransfers, BASE_RPC } from '../books/base.mjs'
 import { createLineage } from '../books/lineage.mjs'
@@ -51,6 +51,15 @@ async function ledgerOf(topic) {
 }
 
 const close = (a, b) => Math.abs(a - b) < 1e-9
+
+// Rows compared as multisets on every field that matters, so a duplicated or altered row is caught.
+const rowKey = r => [r.tx, r.kind, r.counterparty, r.asset, String(r.amount), Number(r.usd).toFixed(9)].join('|')
+function differences(mine, theirs) {
+  const counts = new Map()
+  for (const r of mine) counts.set(rowKey(r), (counts.get(rowKey(r)) ?? 0) + 1)
+  for (const r of theirs) counts.set(rowKey(r), (counts.get(rowKey(r)) ?? 0) - 1)
+  return [...counts.values()].reduce((a, n) => a + Math.abs(n), 0)
+}
 const usd = x => `${x < 0 ? "−" : ""}$${Math.abs(x).toFixed(6)}`
 
 // onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
@@ -100,7 +109,8 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
       const largest = new Map()
       for (const t of txs)
         for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
-          if (!isSystem(e.account) && !scope.hedera.includes(e.account)) largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? 0 : Math.abs(e.amount)))
+          // Same rule as the server: only USDC at or above dust makes a token sender worth tracing.
+          if (!isSystem(e.account) && !scope.hedera.includes(e.account)) largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? (e.token_id === usdc.hederaId && Math.abs(e.amount) >= 1000 ? 1000 : 0) : Math.abs(e.amount)))
       const traces = {}
       for (const [a, v] of largest) if (v >= 1000) traces[a] = await lineage.trace(a, roots)
       for (const [a, t] of Object.entries(traces)) if (t.unverifiable) unverifiable.add(a)
@@ -110,9 +120,8 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
     const asOf = Date.parse(claim.at) / 1000
     const mine = rows.filter(r => r.chain === 'hedera:mainnet' && Number(r.time) <= asOf)
     const theirs = claim.rows.filter(r => r.chain === 'hedera:mainnet')
-    const key = r => `${r.tx}|${r.kind}|${r.counterparty}|${r.amount}`
-    const missing = theirs.filter(r => !mine.some(m => key(m) === key(r))).length + mine.filter(m => !theirs.some(r => key(m) === key(r))).length
-    return { verdict: missing ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} rows from ${scope.hedera.join(', ')}; ${missing ? `${missing} differ from the server` : 'every row matches the server'}` }
+    const differ = differences(mine, theirs)
+    return { verdict: differ ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} rows from ${scope.hedera.join(', ')}; ${differ ? `${differ} differ from the server` : 'every row matches the server, duplicates included'}` }
   })
 
   await check('base', 'Base rows rebuilt from USDC transfer logs', async () => {
@@ -122,8 +131,8 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
     }
     const mine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= Date.parse(claim.at) / 1000)
     const theirs = claim.rows.filter(r => r.chain === 'eip155:8453')
-    const same = mine.length === theirs.length && mine.every(m => theirs.some(r => r.tx === m.tx && r.kind === m.kind && String(r.amount) === String(m.amount)))
-    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${mine.length} USDC transfers on Base; ${same ? 'they match the server' : 'they differ from the server'}` }
+    const differ = differences(mine, theirs)
+    return { verdict: differ ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} USDC transfers on Base; ${differ ? `${differ} differ from the server` : 'they match the server'}` }
   })
 
   // The server's claim is cached; compare only what had happened when it was computed.
@@ -140,7 +149,7 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
 
   await check('solvency', 'Solvency verdict under the loss limit', async () => {
     const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
-    const same = v.status === claim.verdict.status
+    const same = v.status === claim.verdict.status && close(v.lossLimitUsd ?? 0, claim.verdict.lossLimitUsd ?? 0) && close(v.seedUsd ?? 0, claim.verdict.seedUsd ?? 0)
     return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.` }
   })
 

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b0a">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0a'/%3E%3Ctext x='50%25' y='56%25' font-family='Georgia,serif' font-style='italic' font-size='44' text-anchor='middle' dominant-baseline='middle' fill='%23ede8dd'%3EI%3C/text%3E%3Ccircle cx='47' cy='18' r='5' fill='%23ff5b35'/%3E%3C/svg%3E">
+  <title>Proof · Institor</title>
+  <meta name="description" content="Your browser rebuilds every Institor agent's books from public chain data and checks them against what the server claims.">
+</head>
+<body>
+  <div class="atmosphere" aria-hidden="true"></div>
+  <header class="nav">
+    <div class="wrap">
+      <a class="wordmark" href="/"><i></i>Institor</a>
+      <nav>
+        <a href="/#rule">The rule</a>
+        <a href="/#fleet">Fleet</a>
+        <a href="/#books">Books</a>
+        <a href="/proof" aria-current="page">Proof</a>
+        <a href="/judges">For judges</a>
+      </nav>
+      <div class="end"><a class="btn" href="/">Live fleet <span class="arrow">→</span></a></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="hero">
+      <span class="eyebrow fade-up"><span class="pulse"></span>Runs entirely in your browser</span>
+      <h1 class="display words" data-words>Don't trust us. <em>Recompute us.</em></h1>
+      <p class="lede fade-up" style="--delay:600ms">This page rebuilds each agent's books from Hedera's mirror node, Base's USDC logs and ENS, with the same code the server runs, then compares every line with what the server claims. Nothing here is signed or paid for. A check that could not run says so; it is never shown as a pass.</p>
+
+      <div class="key fade-up" style="--delay:750ms">
+        <div><span class="verdict recomputed">recomputed</span><br>Rebuilt here, identical to the server's claim.</div>
+        <div><span class="verdict mismatch">mismatch</span><br>Rebuilt here and different. The server is wrong.</div>
+        <div><span class="verdict unavailable">unavailable</span><br>The check could not run in this browser.</div>
+        <div><span class="verdict reported">reported, not verified here</span><br>Stated, but beyond what a browser can prove.</div>
+      </div>
+
+      <div class="run-bar fade-up" style="--delay:850ms">
+        <span class="status"><span class="pulse" id="run-pulse"></span><span id="status">starting</span></span>
+        <button class="btn" id="run">Run again</button>
+      </div>
+
+      <div id="agents"></div>
+      <div class="group reveal"><div class="group-head"><h4>The rules</h4><span>docs/SPEC.md against the parent's ledger</span></div><ol class="checks" id="spec"></ol></div>
+
+      <div class="lie reveal">
+        <div class="intro">
+          <div><h4>Feed it a lie.</h4><p>Check Censor's books against a claim we have altered: one extra dollar of revenue, the way a dishonest server would report it. Watch the totals row turn red.</p></div>
+          <button class="btn danger" id="lie">Check a dishonest claim</button>
+        </div>
+        <ol class="checks" id="lie-checks"></ol>
+      </div>
+    </section>
+
+    <footer class="site">
+      <p>Verifier: src/browser/verify.mjs, bundled from the server's own books, lineage, Base and solvency modules. Rows are compared as of the moment the server computed its claim, so a sale landing mid-check is not a false alarm.</p>
+      <p>Data: mirror node, base-rpc.publicnode.com, ethereum-sepolia-rpc.publicnode.com.</p>
+    </footer>
+  </main>
+  <script type="module" src="/assets/proof.js"></script>
+</body>
+</html>

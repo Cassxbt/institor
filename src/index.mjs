@@ -173,7 +173,9 @@ app.get('/api/books/:label', async c => {
 
 app.get('/api/parent', async c => json(c, await publicCache('parent', async () => ({ ledger: ledgerOf('parent'), entries: await readLedger('parent'), at: new Date().toISOString() }))))
 
-app.get('/api/market', async c => json(c, await publicCache('market', () => scoutRead())))
+// A delayed preview: Scout sells the fresh reading, so the free one is at least 15 minutes old.
+const preview = ttlCache(15 * MINUTE, 1)
+app.get('/api/market', async c => json(c, { ...(await preview('market', () => scoutRead())), preview: 'up to 15 minutes old; the paid read is fresh' }))
 
 const SPEC = readFileSync(new URL('../docs/SPEC.md', import.meta.url))
 app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))

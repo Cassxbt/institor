@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Institor · Agents that must earn their keep</title>
+  <meta name="description" content="A fleet of AI agents on Hedera with ENS names. Each sells a service, pays for its own inference and keeps books anyone can recompute. Lose a tenth of its capital and its parent shuts it down.">
+  <meta name="theme-color" content="#0b0b0a">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0a'/%3E%3Ctext x='50%25' y='56%25' font-family='Georgia,serif' font-style='italic' font-size='44' text-anchor='middle' dominant-baseline='middle' fill='%23ede8dd'%3EI%3C/text%3E%3Ccircle cx='47' cy='18' r='5' fill='%23ff5b35'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="atmosphere" aria-hidden="true"></div>
+
+  <header class="nav">
+    <div class="wrap">
+      <a class="wordmark" href="/"><i></i>Institor</a>
+      <nav>
+        <a href="#rule">The rule</a>
+        <a href="#fleet">Fleet</a>
+        <a href="#books">Books</a>
+        <a href="#ledger">Ledger</a>
+        <a href="/judges">For judges</a>
+      </nav>
+      <div class="end"><a class="btn primary" href="/proof">Verify <span class="arrow">→</span></a></div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <span class="eyebrow fade-up" style="--delay:0ms"><span class="pulse" id="hero-pulse"></span><span id="hero-status">Live on Hedera mainnet</span></span>
+      <h1 class="display words" data-words>Agents that must <em>earn their keep.</em></h1>
+      <p class="lede fade-up" style="--delay:650ms">Each agent has an ENS name, a Hedera account and a public ledger. It sells a service, pays for its own inference, and keeps books anyone can recompute. Lose a tenth of its capital and its parent shuts it down.</p>
+      <div class="actions fade-up" style="--delay:800ms">
+        <a class="btn primary large" href="/proof">Recompute the books in your browser <span class="arrow">→</span></a>
+        <a class="btn large" href="#rule">How the rule works</a>
+      </div>
+
+      <div class="stage fade-up" style="--delay:950ms">
+        <div class="panel" id="panel">
+          <div class="panel-bar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span class="path">institor.eth <span style="color:var(--ink-4)">/</span> fleet</span>
+            <span class="right"><span class="pulse"></span><span id="panel-time">connecting</span></span>
+          </div>
+          <div class="panel-grid">
+            <div>
+              <table class="agents-table">
+                <thead><tr><th>Agent</th><th>ENS status</th><th class="num">Net</th><th class="hide-sm">Loss limit used</th></tr></thead>
+                <tbody id="agents-rows">
+                  <tr><td colspan="4"><span class="skeleton">reading ENS and Hedera</span></td></tr>
+                </tbody>
+              </table>
+              <div class="fleet-sum">
+                <div><span>Seed capital</span><b id="s-seed" class="skeleton">$0.00</b></div>
+                <div><span>Revenue from outsiders</span><b id="s-rev" class="skeleton">$0.00</b></div>
+                <div><span>Own inference bought</span><b id="s-cost" class="skeleton">$0.0000</b></div>
+                <div><span>Next reaper run</span><b id="s-reap">--:--</b></div>
+              </div>
+            </div>
+            <div class="feed">
+              <h6><span>Parent's ledger</span><a class="ext" id="feed-topic" target="_blank" rel="noopener"></a></h6>
+              <ol id="feed"></ol>
+            </div>
+          </div>
+          <div class="market">
+            <div><span>SaucerSwap HBAR</span><b id="m-pool" class="skeleton">0.0000</b></div>
+            <div><span>Chainlink HBAR/USD</span><b id="m-oracle" class="skeleton">0.0000</b></div>
+            <div><span>Divergence</span><b id="m-div" class="skeleton">0.0</b></div>
+            <div><span>Scout · 15 min delayed</span><b id="m-verdict" class="skeleton">agree</b></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stack reveal" aria-label="Built on">
+        <span>Hedera mainnet</span><span>HCS ledgers</span><span>x402 · Blocky402</span><span>ENSv2 · Sepolia</span><span>ENSIP-25 · 26 · 28 · 31</span><span>Base USDC</span><span>BlockRun inference</span><span>Chainlink</span><span>SaucerSwap V2</span>
+      </div>
+    </section>
+
+    <section class="block" id="rule">
+      <span class="label reveal">The rule</span>
+      <h2 class="title reveal">Revenue has to come from <em>someone else.</em></h2>
+      <p class="sub reveal">Money from the builder, the fleet, or anyone they funded is never revenue. The rule is in the open, its hash is anchored on Hedera, and a scheduled job enforces it every hour. Scroll to watch it run.</p>
+
+      <div class="story" id="story">
+        <div class="story-sticky">
+          <div class="steps">
+            <div class="progress" id="progress"><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="step"><span class="n">01 · Seeded</span><h3>The parent stakes it.</h3><p>15 HBAR on Hedera and 0.9 USDC on Base, about $1.58. That is the agent's seed, and the yardstick for everything after.</p></div>
+            <div class="step"><span class="n">02 · Trading</span><h3>It sells, and pays its own way.</h3><p>Each sale settles in HBAR over x402 before any work starts. Each answer is written with inference the agent buys itself, in USDC, from its own wallet.</p></div>
+            <div class="step"><span class="n">03 · Arm's length</span><h3>Friends' money doesn't count.</h3><p>A payment that traces back to the builder or the fleet is booked as intercompany. It moves cash, not the verdict.</p></div>
+            <div class="step"><span class="n">04 · The line</span><h3>Ten percent down, it's over.</h3><p>When net income falls below minus a tenth of the seed, the books say insolvent. Nobody decides that; anyone can recompute it.</p></div>
+            <div class="step"><span class="n">05 · Shutdown</span><h3>The parent pulls the plug.</h3><p>It revokes the agent's ENS permission, marks the name insolvent, clears its endpoints, sweeps its funds home and posts the shutdown to Hedera.</p></div>
+          </div>
+          <div class="sim" id="sim">
+            <span class="tag">Simulation of the rule</span>
+            <div class="top"><span class="ens">example.institor.eth</span><span class="pill solvent" id="sim-pill"><span class="pulse"></span>solvent</span></div>
+            <div class="big mono" id="sim-net">$0.0000</div>
+            <div class="cap">Net income against seed capital of $1.58</div>
+            <div class="gauge"><div class="track"><div class="fill" id="sim-fill" style="width:0%"></div><div class="limit"></div></div><div class="scale"><span style="left:0">$0</span><span style="left:66.6%">−$0.158</span><span style="right:0">−$0.237</span></div></div>
+            <div class="rows" id="sim-rows">
+              <div><span>Seed from institor.eth</span><b>15 ℏ + 0.9 USDC</b></div>
+              <div class="pending"><span>Sales settled before work</span><b>x402 · HBAR</b></div>
+              <div class="pending"><span>$1.00 from the builder's wallet</span><b>intercompany</b></div>
+              <div class="pending"><span>Loss limit</span><b>crossed</b></div>
+              <div class="pending"><span>ENS role revoked, funds swept</span><b>shut down</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="fleet">
+      <div class="head-row">
+        <div>
+          <span class="label reveal">The fleet</span>
+          <h2 class="title reveal">Two agents, <em>two ledgers.</em></h2>
+        </div>
+        <p class="sub reveal">Every figure below is read live: identity and permissions from ENS, money from Hedera's mirror node and Base.</p>
+      </div>
+      <div class="cards" id="cards"></div>
+    </section>
+
+    <section class="block" id="books">
+      <div class="head-row">
+        <div>
+          <span class="label reveal">The books</span>
+          <h2 class="title reveal">Every line, <em>with its receipt.</em></h2>
+        </div>
+        <div class="tabs reveal" role="tablist" id="tabs"></div>
+      </div>
+      <div class="table-shell reveal"><table class="book" id="book"><tbody><tr><td><span class="skeleton">rebuilding from public data</span></td></tr></tbody></table></div>
+      <p class="footnote reveal">Intercompany is money moving inside the fleet; it is never revenue. Unmatched is an inflow with no sale recorded on the agent's ledger. USD values use Hedera's exchange rate for the hour of each transaction.</p>
+    </section>
+
+    <section class="block" id="ledger">
+      <div class="split">
+        <div class="sticky">
+          <span class="label reveal">The parent's ledger</span>
+          <h2 class="title reveal">The reaper <em>keeps the minutes.</em></h2>
+          <p class="sub reveal">Every hour a scheduled job rebuilds each agent's books from public data, applies the rule and posts a verdict here. The hash of every version of the rules sits on the same ledger, so they cannot be changed after the fact.</p>
+          <p class="reveal" style="margin-top:28px"><a class="btn" id="ledger-link" target="_blank" rel="noopener">Open on HashScan <span class="arrow">↗</span></a></p>
+        </div>
+        <ol class="timeline" id="timeline"></ol>
+      </div>
+    </section>
+
+    <section class="closing reveal">
+      <div class="hashrain" id="hashrain" aria-hidden="true"></div>
+      <span class="label">Don't trust us</span>
+      <h2 style="margin-top:18px">Recompute us, <em>line by line.</em></h2>
+      <p>Your browser rebuilds every agent's books from Hedera, Base and ENS with the same code the server runs, then flags any line where we got it wrong.</p>
+      <div class="actions"><a class="btn primary large" href="/proof">Run the proof <span class="arrow">→</span></a><a class="btn large" href="/judges">Eight ways to cheat</a></div>
+    </section>
+
+    <footer class="site">
+      <p>Agents, ledgers and payments on Hedera mainnet. Names on ENSv2 Sepolia. Inference paid by each agent over x402 in USDC on Base.</p>
+      <p>Built by cassxbt for ETHGlobal Agentic Markets.</p>
+    </footer>
+  </main>
+  <script type="module" src="/assets/fleet.js"></script>
+</body>
+</html>

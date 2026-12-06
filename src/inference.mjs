@@ -6,7 +6,8 @@ import { append } from './ledger.mjs'
 
 const ENDPOINT = 'https://blockrun.ai/api/v1/chat/completions'
 const MODEL = 'openai/gpt-4o-mini'
-const MAX_ATOMIC = 10_000n
+// $0.003: below a third of Scout's cheapest sale, so one note can never cost more than the sale earns.
+const MAX_ATOMIC = 3_000n
 
 export async function ask(agent, prompt, { maxTokens = 160 } = {}) {
   let quoted
