@@ -146,3 +146,23 @@ test('outbound payments split pro rata even when a related account also receives
   }
   assert.deepEqual(buildBooks({ ...base, txs: [pay] }).rows.map(r => [r.kind, r.counterparty, r.amount]), [['intercompany', '0.0.10977549', -5_000_000n], ['cost', '0.0.7777777', -5_000_000n]])
 })
+
+test('duplicate sale entries for the same tx keep the first and flag the duplicate as malformed', () => {
+  const dup = { ...saleEntry, amount: '1' }
+  const { rows, malformed, totals } = buildBooks({ ...base, txs: [sale()], ledger: [saleEntry, dup] })
+  assert.equal(rows[0].kind, 'revenue')
+  assert.ok(totals.revenueUsd > 0)
+  assert.deepEqual(malformed, [dup])
+})
+
+test('sale entries missing payer, asset or amount are flagged as malformed', () => {
+  const missing = [
+    { type: 'sale', tx: saleEntry.tx, asset: '0.0.0', amount: '50000000' },
+    { type: 'sale', tx: saleEntry.tx, payer: '0.0.5555555', amount: '50000000' },
+    { type: 'sale', tx: saleEntry.tx, payer: '0.0.5555555', asset: '0.0.0' },
+  ]
+  const { rows, malformed, totals } = buildBooks({ ...base, txs: [sale()], ledger: missing })
+  assert.equal(rows[0].kind, 'unmatched')
+  assert.equal(totals.revenueUsd, 0)
+  assert.equal(malformed.length, 3)
+})

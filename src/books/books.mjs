@@ -102,8 +102,15 @@ export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () =>
   const sales = new Map()
   const malformed = []
   for (const e of ledger.filter(e => e.type === 'sale' && !String(e.chain ?? '').startsWith('eip155'))) {
+    const hasFields = typeof e.payer === 'string' && e.payer && typeof e.asset === 'string' && e.asset && e.amount != null && String(e.amount) !== ''
+    if (!hasFields) {
+      malformed.push(e)
+      continue
+    }
     try {
-      sales.set(normalizeTxId(e.tx), e)
+      const key = normalizeTxId(e.tx)
+      if (sales.has(key)) malformed.push(e)
+      else sales.set(key, e)
     } catch {
       malformed.push(e)
     }
