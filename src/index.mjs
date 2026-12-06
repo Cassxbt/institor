@@ -8,6 +8,7 @@ import { sepolia } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { paymentMiddleware, x402ResourceServer } from '@x402/hono'
 import { HTTPFacilitatorClient } from '@x402/core/server'
+import { bazaarResourceServerExtension, declareDiscoveryExtension } from '@x402/extensions/bazaar'
 import { ExactHederaScheme } from '@x402/hedera/exact/server'
 import { SEPOLIA_RPC, allAgents, fleet, fleetEvm } from './config.mjs'
 import { accounts, mirrorOrNull as get } from './hedera.mjs'
@@ -74,10 +75,57 @@ export const services = {
     agent: 'agent-b',
     tinybars: '50000000',
     description: 'Funding-link check for a Hedera account: which recent payers were funded by the account itself or its funders, which show no funding link, and which could not be traced. It cannot tell a sale from a gift.',
-    async validate(c) {
+    bazaar: declareDiscoveryExtension({
+      method: 'GET',
+      input: { account: '0.0.10977550' },
+      inputSchema: {
+        required: ['account'],
+        properties: {
+          account: { type: 'string', pattern: '^0\\.0\\.[1-9]\\d{0,9}$', description: 'Hedera mainnet account id (0.0.<number>)' },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        example: {
+          generatedAt: '2026-12-06T00:00:00.000Z',
+          account: '0.0.10977550',
+          window: { transactions: 25, from: '1796400000.000000000', to: '1796500000.000000000' },
+          roots: ['0.0.10977550', '0.0.10977549'],
+          inboundUsd: 1.5,
+          unlinkedUsd: 0.25,
+          relatedUsd: 1.25,
+          notTracedUsd: 0,
+          unverifiedUsd: 0,
+          unlinkedShare: 0.166667,
+          payers: [{ payer: '0.0.10977549', verdict: 'related', dust: false, payments: 2, dustPayments: 0, usd: 1.25, assets: ['HBAR'] }],
+          method: 'Hedera mirror node only.',
+          verdict: { text: 'Most inbound transfers trace to the account funder.', paidBy: 'censor.institor.eth', cost: { hbar: 0.063, tx: '0.0.10571514@1796500000.000000001', chain: 'hedera:mainnet', vendor: 'rhizo' } },
+        },
+        schema: {
+          required: ['generatedAt', 'account', 'window', 'roots', 'inboundUsd', 'unlinkedUsd', 'relatedUsd', 'notTracedUsd', 'unverifiedUsd', 'payers', 'method', 'verdict'],
+          properties: {
+            generatedAt: { type: 'string' },
+            account: { type: 'string' },
+            window: { type: 'object' },
+            roots: { type: 'array', items: { type: 'string' } },
+            inboundUsd: { type: 'number' },
+            unlinkedUsd: { type: 'number' },
+            relatedUsd: { type: 'number' },
+            notTracedUsd: { type: 'number' },
+            unverifiedUsd: { type: 'number' },
+            unlinkedShare: { type: ['number', 'null'] },
+            payers: { type: 'array', items: { type: 'object' } },
+            method: { type: 'string' },
+            verdict: { type: 'object' },
+          },
+        },
+      },
+    }),
+    async validate(c, { accountExists } = {}) {
       const account = c.req.query('account') ?? ''
       if (!ACCOUNT_ID.test(account)) return c.json({ error: 'pass ?account=0.0.<number>' }, 400)
-      if (!(await exists(account, () => get(`/accounts/${account}?transactions=false`).then(Boolean)))) return c.json({ error: 'account not found on Hedera mainnet' }, 404)
+      const checkExists = accountExists ?? (id => exists(id, () => get(`/accounts/${id}?transactions=false`).then(Boolean)))
+      if (!(await checkExists(account))) return c.json({ error: 'account not found on Hedera mainnet' }, 404)
     },
     run(c, agent) {
       const account = c.req.query('account')
@@ -94,6 +142,38 @@ export const services = {
     agent: 'agent-a',
     tinybars: '20000000',
     description: "Hedera's main HBAR/USDC pool (SaucerSwap V2) against the Chainlink HBAR/USD feed: agree, diverged or oracle stale, with the block and oracle round to reproduce it.",
+    bazaar: declareDiscoveryExtension({
+      method: 'GET',
+      input: {},
+      inputSchema: { properties: {}, additionalProperties: false },
+      output: {
+        example: {
+          at: '2026-12-06T00:00:00.000Z',
+          block: '94000000',
+          pool: { id: '0.0.3964804', address: '0x00000000000000000000000000000000003c7f84', pair: 'USDC/HBAR', feeBps: 15, decimals0: 6, decimals1: 8, sqrtPriceX96: '185000000000000000000000000000', tick: -275000, hbarUsd: 0.052 },
+          oracle: { name: 'Chainlink HBAR / USD', proxy: '0xAF685FB45C12b92b5054ccb9313e135525F9b5d5', heartbeat: 86400, roundId: '18446744073709551616', hbarUsd: 0.052, updatedAt: 1796500000 },
+          thresholdBps: 100,
+          verdict: 'agree',
+          divergenceBps: 4.2,
+          ageSeconds: 120,
+          note: { text: 'Pool and Chainlink agree within 5 bps.', paidBy: 'scout.institor.eth', cost: { hbar: 0.063, tx: '0.0.10571514@1796500000.000000001', chain: 'hedera:mainnet', vendor: 'rhizo' } },
+        },
+        schema: {
+          required: ['at', 'block', 'pool', 'oracle', 'thresholdBps', 'verdict', 'note'],
+          properties: {
+            at: { type: 'string' },
+            block: { type: 'string' },
+            pool: { type: 'object', required: ['id', 'pair', 'hbarUsd'], properties: { id: { type: 'string' }, pair: { type: 'string' }, hbarUsd: { type: 'number' } } },
+            oracle: { type: 'object', required: ['name', 'hbarUsd', 'updatedAt'], properties: { name: { type: 'string' }, hbarUsd: { type: 'number' }, updatedAt: { type: 'integer' } } },
+            thresholdBps: { type: 'number' },
+            verdict: { type: 'string', enum: ['agree', 'diverged', 'oracle stale', 'pool invalid', 'oracle invalid'] },
+            divergenceBps: { type: 'number' },
+            ageSeconds: { type: 'integer' },
+            note: { type: 'object' },
+          },
+        },
+      },
+    }),
     async validate() {},
     run(_c, agent) {
       return reads('read', async () => {
@@ -145,6 +225,7 @@ export function createApp({
   canaryAccount = accounts.canary,
   canaryEvm = fleetEvm.canary,
   canaryLedger = ledgerOf('canary'),
+  accountExists = id => exists(id, () => get(`/accounts/${id}?transactions=false`).then(Boolean)),
 } = {}) {
   const activeServices = { ...services, ...(canaryAccount ? testServices : {}) }
   const activeTests = canaryAccount && canaryEvm ? fleet.test : []
@@ -159,6 +240,7 @@ export function createApp({
         accepts: { scheme: 'exact', network: NETWORK, payTo: payToOf(s), price: { amount: s.tinybars, asset: '0.0.0' }, extra: { paymentFlow: 'upfront' } },
         description: s.description,
         mimeType: 'application/json',
+        ...(s.bazaar && { extensions: s.bazaar }),
       },
     ]),
   )
@@ -185,6 +267,7 @@ export function createApp({
 
   const resourceServer = new x402ResourceServer(facilitator)
     .register(NETWORK, new ExactHederaScheme())
+    .registerExtension(bazaarResourceServerExtension)
     .onAfterSettle(async ({ result, requirements, transportContext }) => {
       if (!result.success) return
       // The path comes from the server's own request context, never from the client-echoed resource URL.
@@ -301,7 +384,7 @@ export function createApp({
         return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
       }
       if (status !== 'solvent') return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
-      return (await s.validate(c)) ?? next()
+      return (await s.validate(c, { accountExists })) ?? next()
     })
     app.use(path, paymentMiddleware({ [`GET ${path}`]: routes[`GET ${path}`] }, resourceServer))
   }

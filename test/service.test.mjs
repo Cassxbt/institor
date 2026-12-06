@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { extractDiscoveryInfo, validateDiscoveryExtension, validateDiscoveryExtensionSpec } from '@x402/extensions/bazaar'
 import { createApp } from '../src/index.mjs'
 
 const stubFacilitator = () => ({
@@ -233,4 +234,42 @@ test('canary test route enforces the ENS gate (402 while solvent, 410 after shut
   const apiBody = await apiRes.json()
   assert.deepEqual(apiBody.services.map(s => s.id).sort(), ['censor.check', 'scout.read'])
   assert.equal(apiBody.testServices[0].id, 'canary.ping')
+})
+
+test('production routes advertise valid x402 Bazaar discovery metadata while canary does not', async () => {
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    accountExists: async () => true,
+    canaryAccount: '0.0.9990001',
+    canaryEvm: '0x1111111111111111111111111111111111111111',
+    canaryLedger: '0.0.9990002',
+  })
+
+  const scoutRes = await app.fetch(new Request('https://institor-inky.vercel.app/scout/read'))
+  assert.equal(scoutRes.status, 402)
+  const scoutReqd = JSON.parse(Buffer.from(scoutRes.headers.get('payment-required'), 'base64').toString())
+  assert.ok(scoutReqd.extensions?.bazaar, 'scout missing bazaar extension')
+  assert.deepEqual(validateDiscoveryExtension(scoutReqd.extensions.bazaar), { valid: true })
+  assert.deepEqual(validateDiscoveryExtensionSpec(scoutReqd.extensions.bazaar), { valid: true })
+  assert.equal(scoutReqd.extensions.bazaar.info.input.method, 'GET')
+  assert.equal(scoutReqd.extensions.bazaar.info.output.example.verdict, 'agree')
+  const scoutExtracted = extractDiscoveryInfo({ x402Version: 2, resource: scoutReqd.resource, extensions: scoutReqd.extensions }, scoutReqd.accepts[0], true)
+  assert.equal(scoutExtracted?.resourceUrl, 'https://institor-inky.vercel.app/scout/read')
+
+  const censorRes = await app.fetch(new Request('https://institor-inky.vercel.app/censor/check?account=0.0.10977550'))
+  assert.equal(censorRes.status, 402)
+  const censorReqd = JSON.parse(Buffer.from(censorRes.headers.get('payment-required'), 'base64').toString())
+  assert.ok(censorReqd.extensions?.bazaar, 'censor missing bazaar extension')
+  assert.deepEqual(validateDiscoveryExtension(censorReqd.extensions.bazaar), { valid: true })
+  assert.deepEqual(validateDiscoveryExtensionSpec(censorReqd.extensions.bazaar), { valid: true })
+  assert.equal(censorReqd.extensions.bazaar.info.input.queryParams.account, '0.0.10977550')
+  assert.deepEqual(censorReqd.extensions.bazaar.schema.properties.input.properties.queryParams.required, ['account'])
+  const censorExtracted = extractDiscoveryInfo({ x402Version: 2, resource: censorReqd.resource, extensions: censorReqd.extensions }, censorReqd.accepts[0], true)
+  assert.equal(censorExtracted?.resourceUrl, 'https://institor-inky.vercel.app/censor/check')
+
+  const canaryRes = await app.fetch(new Request('https://institor-inky.vercel.app/canary/ping'))
+  assert.equal(canaryRes.status, 402)
+  const canaryReqd = JSON.parse(Buffer.from(canaryRes.headers.get('payment-required'), 'base64').toString())
+  assert.equal(canaryReqd.extensions?.bazaar, undefined)
 })
