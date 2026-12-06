@@ -1160,4 +1160,48 @@ test('partial recovery guards unindexed second sweeps, excludes post-insolvency 
 
   const fleetJs = readFileSync(new URL('../public/assets/fleet.js', import.meta.url), 'utf8')
   assert.match(fleetJs, /document\.getElementById\('timeline'\)\.replaceChildren\(\s*\.\.\.logicalParentEntries\(parent\.entries\)/)
+
+  // Case 6: Normal Run-1 shutdown (without ens_at) still uses skewed initialSweepAt on Run 2 so pre-shutdown returns never become fake late sweeps,
+  // and historical token_sweeps do not inflate effectiveHbarReserve for an unindexed HBAR sweep.
+  const entries6 = [
+    { type: 'shutdown', op_id: 'shutdown:6', agent: 'canary.institor.eth', ens: ['0xens6'], hedera_sweep: 'init-sweep-6', base_sweep: null },
+  ]
+  const res6 = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => ({
+      scope: { hedera: ['0.0.9990001'], base: [] },
+      rows: [
+        { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '1796520010' },
+        { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '1796521000' },
+        { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'pre-shutdown-return', time: '1796521500' },
+        { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -500_000_000n, usd: -0.25, tx: 'init-sweep-6', time: '1796522005' },
+      ],
+      totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+    }),
+    readParentLedger: async () => [...entries6],
+    appendParent: async e => (entries6.push(e), e),
+    ens: ens1, sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(res6.errors.length, 0)
+  assert.equal(entries6.filter(e => e.type === 'sweep').length, 0)
+
+  const histTokens = Array.from({ length: 10 }, (_, i) => ({ token: `0.0.${600000 + i}`, amount: '1', tx: `0.0.9990001-17965210${String(i).padStart(2, '0')}-000000001` }))
+  const entries7 = [{ type: 'sweep', partial: true, op_id: 'partial:hist', agent: 'canary.institor.eth', ens: ['0xens7'], ens_at: '1796521000', hedera_sweep: null, token_sweeps: histTokens, base_sweep: null }]
+  const res7 = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => ({
+      scope: { hedera: ['0.0.9990001'], base: [] },
+      rows: [
+        { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '1796520010' },
+        { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -675_000_000n, usd: -0.3375, tx: 'spend', time: '1796520020' },
+      ],
+      totals: { revenueUsd: 0, costUsd: 0.3375, netUsd: -0.3375 },
+    }),
+    readParentLedger: async () => [...entries7],
+    appendParent: async e => (entries7.push(e), e),
+    ens: ens1, sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(res7.errors.length, 1)
+  assert.match(res7.errors[0].error.message, /shutdown evidence pending: missing hedera_sweep/)
+  assert.equal(entries7.some(e => e.type === 'shutdown'), false)
 })

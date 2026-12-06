@@ -770,7 +770,8 @@ async function shutdown(agent, books, verdict, hasBase, logicalEntries, { ens, s
   const missingEvidence = []
   if (!allEns.length) missingEvidence.push('ens')
   if (recovering) {
-    const effectiveHbarReserve = HBAR_FEE_RESERVE + BigInt(tokenSweeps.length + restrictedTokens.length) * HTS_SWEEP_FEE_RESERVE
+    const attemptedNow = (hedera.tokenSweeps?.length ?? 0) + (hedera.restrictedTokens?.length ?? 0)
+    const effectiveHbarReserve = HBAR_FEE_RESERVE + BigInt(attemptedNow) * HTS_SWEEP_FEE_RESERVE
     const allKnownHederaIndexed = hederaSweeps.every(tx => booksHasTx(books, 'hedera:mainnet', tx))
     if (!hedera.hederaSweep && allKnownHederaIndexed && books?.scope?.hedera?.length && bookHbarBalance(books) > effectiveHbarReserve) {
       missingEvidence.push('hedera_sweep')
@@ -932,7 +933,7 @@ export async function runReaper({
           ...(books?.rows ?? []).filter(r => initialTxs.has(safeNormalizeTxId(r.tx))).map(r => parseTime(r.time)),
         )
         const verifiedSinceNs = maxNs(parseTime(insolvencyBoundary(books, parentHedera, parentEvm)), withSkewFloor(parseTime(priorShutdown.ens_at)))
-        const lateSinceNs = verifiedSinceNs ?? withSkewFloor(maxNs(initialSweepAt, parseTime(priorShutdown.at)))
+        const lateSinceNs = maxNs(verifiedSinceNs, withSkewFloor(initialSweepAt)) ?? withSkewFloor(parseTime(priorShutdown.at))
         const reconciled = lateSinceNs != null
           ? reconcileSweepsFromBooks(books, parentHedera, parentEvm, {
               sinceNs: lateSinceNs,
