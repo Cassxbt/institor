@@ -3,31 +3,37 @@
 import { createPublicClient, http, parseAbiItem } from 'viem'
 import { base } from 'viem/chains'
 import { usdc } from '../config.mjs'
+import { mapLimit } from '../util.mjs'
 
 export const BASE_RPC = process.env.BASE_RPC ?? 'https://base-rpc.publicnode.com'
 const WINDOW = 49_999n
+const WINDOW_CONCURRENCY = 4
 const transfer = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 value)')
 
-export async function usdcTransfers(address, fromBlock, client = createPublicClient({ chain: base, transport: http(BASE_RPC) })) {
+export async function usdcTransfers(address, fromBlock, client = createPublicClient({ chain: base, transport: http(BASE_RPC, { timeout: 8000, retryCount: 2 }) })) {
   const head = await client.getBlockNumber()
-  const logs = []
+  const windows = []
   for (let start = BigInt(fromBlock); start <= head; start += WINDOW + 1n) {
-    const end = start + WINDOW > head ? head : start + WINDOW
+    windows.push([start, start + WINDOW > head ? head : start + WINDOW])
+  }
+  const chunks = await mapLimit(windows, WINDOW_CONCURRENCY, async ([start, end]) => {
     const [incoming, outgoing] = await Promise.all([
       client.getLogs({ address: usdc.base, event: transfer, args: { to: address }, fromBlock: start, toBlock: end }),
       client.getLogs({ address: usdc.base, event: transfer, args: { from: address }, fromBlock: start, toBlock: end }),
     ])
-    logs.push(...incoming, ...outgoing)
-  }
-  const blocks = new Map()
-  for (const l of logs) if (!blocks.has(l.blockNumber)) blocks.set(l.blockNumber, client.getBlock({ blockNumber: l.blockNumber }).then(b => b.timestamp))
+    return [...incoming, ...outgoing]
+  })
+  const logs = chunks.flat()
+  const uniqueBlocks = [...new Set(logs.map(l => l.blockNumber))]
+  const timestamps = new Map(await mapLimit(uniqueBlocks, 8, async blockNumber => [blockNumber, (await client.getBlock({ blockNumber })).timestamp]))
   const seen = new Set()
   const out = []
-  for (const l of logs.sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : Number(a.blockNumber - b.blockNumber)))) {
+  const ordered = logs.sort((a, b) => (a.blockNumber < b.blockNumber ? -1 : a.blockNumber > b.blockNumber ? 1 : a.logIndex - b.logIndex))
+  for (const l of ordered) {
     const key = `${l.transactionHash}:${l.logIndex}`
     if (seen.has(key)) continue
     seen.add(key)
-    out.push({ tx: l.transactionHash, logIndex: l.logIndex, block: l.blockNumber, time: String(await blocks.get(l.blockNumber)), from: l.args.from, to: l.args.to, value: l.args.value })
+    out.push({ tx: l.transactionHash, logIndex: l.logIndex, block: l.blockNumber, time: String(timestamps.get(l.blockNumber)), from: l.args.from, to: l.args.to, value: l.args.value })
   }
   return out
 }

@@ -183,7 +183,7 @@ export function createApp({
   app.use('*', cors({ origin: '*', exposeHeaders: ['payment-required', 'payment-response'] }))
 
   // Public, read-only data for the site. Nothing here is paid for or signed; everything is cached.
-  const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=60' })
+  const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' })
   const publicCache = ttlCache(5 * MINUTE, 20)
   const labels = new Set(fleet.agents.map(a => a.label))
 
@@ -219,7 +219,7 @@ export function createApp({
   app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
 
   app.get('/api', c =>
-    c.json({
+    json(c, {
       fleet: fleet.parent.name,
       services: Object.entries(services).map(([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: accounts[s.agent], ens: ensName(agentOf(s)), description: s.description })),
     }),

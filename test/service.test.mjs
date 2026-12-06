@@ -102,3 +102,10 @@ test('handler failure after settlement logs a failed entry and returns 502 with 
   assert.equal(written[0].entry.amount, '20000000')
   assert.equal(written[0].entry.reason, 'rpc down')
 })
+
+test('public API JSON responses send CDN s-maxage and stale-while-revalidate headers', async () => {
+  const app = createApp({ readStatus: async () => 'solvent', facilitator: stubFacilitator() })
+  const res = await app.fetch(new Request('http://localhost/api'))
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('cache-control'), 'public, s-maxage=60, stale-while-revalidate=300')
+})

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { baseRows } from '../src/books/base.mjs'
+import { baseRows, usdcTransfers } from '../src/books/base.mjs'
 
 const CENSOR = '0x690932b5EC8c7A6078e3d106a1F90D3742B0B788'
 const PARENT = '0xba9471bd0ead852afd9c573f656645df24c1f46a'
@@ -27,4 +27,38 @@ test('a Base sale counts as revenue only with a matching ledger entry from an un
   assert.equal(baseRows({ address: CENSOR, transfers: [sale], ledger: [], isRelated })[0].kind, 'unmatched')
   const fromBuilder = { ...sale, from: '0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9' }
   assert.equal(baseRows({ address: CENSOR, transfers: [fromBuilder], ledger: [{ ...entry, payer: fromBuilder.from }], isRelated })[0].kind, 'intercompany')
+})
+
+test('usdcTransfers fetches many windows concurrently (up to 4) and preserves block/log order', async () => {
+  const fromBlock = 1_000_000n
+  const head = fromBlock + 500_000n
+  let active = 0
+  let maxActive = 0
+  const client = {
+    getBlockNumber: async () => head,
+    getLogs: async ({ args, fromBlock: start }) => {
+      // Only incoming queries sleep so window concurrency is measured cleanly across windows.
+      if (args.to) {
+        active++
+        maxActive = Math.max(maxActive, active)
+        // Reverse delay order so later windows finish earlier and sorting is exercised.
+        const idx = Number((start - fromBlock) / 50_000n)
+        await new Promise(r => setTimeout(r, (12 - idx) * 4))
+        active--
+        return [
+          { blockNumber: start + 10n, logIndex: 2, transactionHash: `0x${idx.toString(16).padStart(2, '0')}b`, args: { from: PARENT, to: CENSOR, value: BigInt(idx + 1) } },
+          { blockNumber: start + 10n, logIndex: 1, transactionHash: `0x${idx.toString(16).padStart(2, '0')}a`, args: { from: PARENT, to: CENSOR, value: BigInt(idx + 100) } },
+        ]
+      }
+      return []
+    },
+    getBlock: async ({ blockNumber }) => ({ timestamp: blockNumber + 1000n }),
+  }
+  const rows = await usdcTransfers(CENSOR, fromBlock, client)
+  assert.ok(maxActive > 1 && maxActive <= 4, `expected concurrency in 2..4, got ${maxActive}`)
+  assert.equal(rows.length, 22)
+  for (let i = 1; i < rows.length; i++) {
+    const prev = rows[i - 1], cur = rows[i]
+    assert.ok(prev.block < cur.block || (prev.block === cur.block && prev.logIndex < cur.logIndex))
+  }
 })
