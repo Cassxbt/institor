@@ -44,7 +44,6 @@ function ttlCache(ms, limit) {
 const reports = ttlCache(10 * MINUTE, 500)
 const reads = ttlCache(MINUTE / 2, 1)
 const exists = ttlCache(10 * MINUTE, 5000)
-const statuses = ttlCache(MINUTE, 10)
 
 const agentOf = s => fleet.agents.find(a => a.key === s.agent)
 const ensName = agent => `${agent.label}.${fleet.parent.name}`
@@ -103,31 +102,6 @@ export const services = {
   },
 }
 
-const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: FACILITATOR }))
-  .register(NETWORK, new ExactHederaScheme())
-  .onAfterSettle(async ({ result, requirements, transportContext }) => {
-    if (!result.success) return
-    // The path comes from the server's own request context, never from the client-echoed resource URL.
-    const request = transportContext?.request
-    const service = services[request?.path]
-    if (!service || requirements.payTo !== accounts[service.agent]) {
-      console.error('settled payment with no matching service', request?.path, result.transaction)
-      return
-    }
-    const query = new URL(request.adapter.getUrl()).search
-    const entry = {
-      type: 'sale',
-      service: service.id,
-      tx: result.transaction,
-      payer: result.payer,
-      asset: requirements.asset,
-      amount: requirements.amount,
-      req: createHash('sha256').update(request.path + query).digest('hex'),
-    }
-    // After the response: a slow ledger write must never hold up a buyer who has already paid.
-    waitUntil(record(agentOf(service), entry))
-  })
-
 const routes = Object.fromEntries(
   Object.entries(services).map(([path, s]) => [
     `GET ${path}`,
@@ -141,73 +115,127 @@ const routes = Object.fromEntries(
   ]),
 )
 
-const app = new Hono()
-app.use('*', cors({ origin: '*', exposeHeaders: ['payment-required', 'payment-response'] }))
-
-// Public, read-only data for the site. Nothing here is paid for or signed; everything is cached.
-const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=60' })
-const publicCache = ttlCache(5 * MINUTE, 20)
-const labels = new Set(fleet.agents.map(a => a.label))
-
-app.get('/api/fleet', async c =>
-  json(c, await publicCache('fleet', async () => ({
-    parent: { name: fleet.parent.name, hedera: accounts[fleet.parent.key], ledger: ledgerOf('parent'), base: fleetEvm.parent },
-    agents: await Promise.all(
-      fleet.agents.map(async a => {
-        const [path, s] = Object.entries(services).find(([, s]) => s.agent === a.key)
-        return { label: a.label, hedera: accounts[a.key], ledger: ledgerOf(a.label), base: fleetEvm[a.key], service: { id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, description: s.description }, ens: await readAgent(ens, ensName(a)) }
-      }),
-    ),
-    at: new Date().toISOString(),
-  }))),
-)
-
-app.get('/api/books/:label', async c => {
-  const label = c.req.param('label')
-  if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
-  return json(c, await publicCache(`books:${label}`, async () => {
-    const books = await booksOf(label)
-    return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
-  }))
-})
-
-app.get('/api/parent', async c => json(c, await publicCache('parent', async () => ({ ledger: ledgerOf('parent'), entries: await readLedger('parent'), at: new Date().toISOString() }))))
-
-// A delayed preview: Scout sells the fresh reading, so the free one is at least 15 minutes old.
-const preview = ttlCache(15 * MINUTE, 1)
-app.get('/api/market', async c => json(c, { ...(await preview('market', () => scoutRead())), preview: 'up to 15 minutes old; the paid read is fresh' }))
-
 const SPEC = readFileSync(new URL('../docs/SPEC.md', import.meta.url))
 // The function owns every route on Vercel, including the root, so it serves the home page itself.
 const HOME = readFileSync(new URL('../public/index.html', import.meta.url))
-app.get('/', c => c.body(HOME, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' }))
-app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
+const canonicalServices = new Map(Object.keys(services).map(p => [p.toLowerCase(), p]))
 
-app.get('/api', c =>
-  c.json({
-    fleet: fleet.parent.name,
-    services: Object.entries(services).map(([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: accounts[s.agent], ens: ensName(agentOf(s)), description: s.description })),
-  }),
-)
+function normalizeServicePath(raw) {
+  let decoded = raw
+  try {
+    decoded = decodeURIComponent(raw)
+  } catch {}
+  return decoded.replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase() || '/'
+}
 
-// Before the paywall, so nobody pays for a request that can only fail. ENS is the switch: an agent the
-// parent has marked insolvent does not sell, and if ENS cannot be read the service fails closed.
-for (const [path, s] of Object.entries(services))
-  app.use(path, async (c, next) => {
-    const name = ensName(agentOf(s))
-    let status
-    try {
-      status = await statuses(name, () => ens.getEnsText({ name: normalize(name), key: 'agent-status' }))
-    } catch {
-      return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
-    }
-    if (status !== 'solvent') return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
-    return (await s.validate(c)) ?? next()
+export function createApp({
+  readStatus = name => ens.getEnsText({ name: normalize(name), key: 'agent-status' }),
+  facilitator = new HTTPFacilitatorClient({ url: FACILITATOR }),
+} = {}) {
+  const statusCache = ttlCache(MINUTE, 10)
+  const resourceServer = new x402ResourceServer(facilitator)
+    .register(NETWORK, new ExactHederaScheme())
+    .onAfterSettle(async ({ result, requirements, transportContext }) => {
+      if (!result.success) return
+      // The path comes from the server's own request context, never from the client-echoed resource URL.
+      const request = transportContext?.request
+      const service = services[request?.path]
+      if (!service || requirements.payTo !== accounts[service.agent]) {
+        console.error('settled payment with no matching service', request?.path, result.transaction)
+        return
+      }
+      const query = new URL(request.adapter.getUrl()).search
+      const entry = {
+        type: 'sale',
+        service: service.id,
+        tx: result.transaction,
+        payer: result.payer,
+        asset: requirements.asset,
+        amount: requirements.amount,
+        req: createHash('sha256').update(request.path + query).digest('hex'),
+      }
+      // After the response: a slow ledger write must never hold up a buyer who has already paid.
+      waitUntil(record(agentOf(service), entry))
+    })
+
+  const app = new Hono()
+  app.use('*', cors({ origin: '*', exposeHeaders: ['payment-required', 'payment-response'] }))
+
+  // Public, read-only data for the site. Nothing here is paid for or signed; everything is cached.
+  const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=60' })
+  const publicCache = ttlCache(5 * MINUTE, 20)
+  const labels = new Set(fleet.agents.map(a => a.label))
+
+  app.get('/api/fleet', async c =>
+    json(c, await publicCache('fleet', async () => ({
+      parent: { name: fleet.parent.name, hedera: accounts[fleet.parent.key], ledger: ledgerOf('parent'), base: fleetEvm.parent },
+      agents: await Promise.all(
+        fleet.agents.map(async a => {
+          const [path, s] = Object.entries(services).find(([, s]) => s.agent === a.key)
+          return { label: a.label, hedera: accounts[a.key], ledger: ledgerOf(a.label), base: fleetEvm[a.key], service: { id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, description: s.description }, ens: await readAgent(ens, ensName(a)) }
+        }),
+      ),
+      at: new Date().toISOString(),
+    }))),
+  )
+
+  app.get('/api/books/:label', async c => {
+    const label = c.req.param('label')
+    if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
+    return json(c, await publicCache(`books:${label}`, async () => {
+      const books = await booksOf(label)
+      return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
+    }))
   })
 
-app.use(paymentMiddleware(routes, resourceServer))
+  app.get('/api/parent', async c => json(c, await publicCache('parent', async () => ({ ledger: ledgerOf('parent'), entries: await readLedger('parent'), at: new Date().toISOString() }))))
 
-for (const [path, s] of Object.entries(services)) app.get(path, async c => c.json(await s.run(c, agentOf(s))))
+  // A delayed preview: Scout sells the fresh reading, so the free one is at least 15 minutes old.
+  const preview = ttlCache(15 * MINUTE, 1)
+  app.get('/api/market', async c => json(c, { ...(await preview('market', () => scoutRead())), preview: 'up to 15 minutes old; the paid read is fresh' }))
+
+  app.get('/', c => c.body(HOME, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' }))
+  app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
+
+  app.get('/api', c =>
+    c.json({
+      fleet: fleet.parent.name,
+      services: Object.entries(services).map(([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: accounts[s.agent], ens: ensName(agentOf(s)), description: s.description })),
+    }),
+  )
+
+  // Reject path variants that @x402/core normalises (trailing slash, doubled slash, different case)
+  // before the ENS gate or paywall can ever run, so no buyer is challenged for a route that 404s.
+  app.use('*', async (c, next) => {
+    const raw = new URL(c.req.url).pathname
+    const canon = canonicalServices.get(normalizeServicePath(raw))
+    if (canon && raw !== canon) return c.json({ error: 'not found' }, 404)
+    return next()
+  })
+
+  // Before the paywall, so nobody pays for a request that can only fail. ENS is the switch: an agent the
+  // parent has marked insolvent does not sell, and if ENS cannot be read the service fails closed.
+  for (const [path, s] of Object.entries(services)) {
+    app.use(path, async (c, next) => {
+      const name = ensName(agentOf(s))
+      let status
+      try {
+        status = await statusCache(name, () => readStatus(name))
+      } catch {
+        return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
+      }
+      if (status !== 'solvent') return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
+      return (await s.validate(c)) ?? next()
+    })
+    app.use(path, paymentMiddleware({ [`GET ${path}`]: routes[`GET ${path}`] }, resourceServer))
+  }
+
+  for (const [path, s] of Object.entries(services)) app.get(path, async c => c.json(await s.run(c, agentOf(s))))
+
+  return app
+}
+
+const app = createApp()
 
 export { app }
 export default app
