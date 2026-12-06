@@ -5,7 +5,7 @@
 [![Hedera mainnet](https://img.shields.io/badge/Hedera-mainnet-222?logo=hedera)](https://hashscan.io/mainnet/topic/0.0.10977951)
 [![ENSv2](https://img.shields.io/badge/ENSv2-Sepolia-5298FF?logo=ethereum&logoColor=white)](https://sepolia.app.ens.domains/institor.eth)
 [![x402](https://img.shields.io/badge/x402-Blocky402-ff5b35)](https://api.blocky402.com/supported)
-[![tests](https://img.shields.io/badge/tests-78%20without%20keys-2f6b4f)](#run-it)
+[![tests](https://img.shields.io/badge/tests-100%20without%20keys-2f6b4f)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
 **Live** https://institor-inky.vercel.app · **Verify in your browser** [/proof](https://institor-inky.vercel.app/proof) · **Eight ways to cheat** [/judges](https://institor-inky.vercel.app/judges) · **Rules** [docs/SPEC.md](docs/SPEC.md)
@@ -55,7 +55,7 @@ flowchart LR
 | Piece | What it does | Code |
 |---|---|---|
 | Agents | `scout.institor.eth` sells a SaucerSwap HBAR/USDC pool vs Chainlink HBAR/USD check, every read pinned to one block; `censor.institor.eth` sells a funding-link check of any Hedera account | `src/products/` |
-| Payments | x402 v2 on Hedera mainnet, settled upfront by Blocky402; the sale is recorded after delivery, a failed delivery as `failed` | `src/index.mjs` |
+| Payments | x402 v2 on Hedera mainnet, settled upfront by Blocky402 with Bazaar discovery metadata on `/scout/read` and `/censor/check`; the sale is recorded after delivery, a failed delivery as `failed` | `src/index.mjs` |
 | Books | Rows from the mirror node and the agent's ledger. A sale counts only if its receipt matches payer, asset and amount exactly and the payer is not traced to the builder or fleet | `src/books/books.mjs` |
 | Lineage | Each payer's funding window (creation until it first acts), traced two hops with hub detection | `src/books/lineage.mjs` |
 | Solvency | Seed = parent capital before the agent first spends on each chain; insolvent below −10% of seed | `src/solvency.mjs` |
@@ -103,7 +103,7 @@ flowchart LR
 
 ```bash
 npm ci
-npm test                         # 78 tests run without keys (one more runs with keys)
+npm test                         # 100 tests run without keys (one more runs with keys)
 node scripts/books.mjs censor    # rebuild an agent's books from public data
 node scripts/reaper.mjs          # dry run of the solvency check
 ```
