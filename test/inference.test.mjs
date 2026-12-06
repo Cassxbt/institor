@@ -14,7 +14,7 @@ const fakeScheme = () => ({
   }),
 })
 
-function mockFetch({ rhizoAmount = '6316833', rhizoFail = false, blockrunAmount = '2000', blockrunFail = false } = {}) {
+function mockFetch({ rhizoAmount = '6316833', rhizoFail = false, rhizoSettledFail = false, rhizoAccepts = null, blockrunAmount = '2000', blockrunFail = false } = {}) {
   const calls = []
   const fn = async (input, init = {}) => {
     const url = input instanceof Request ? input.url : String(input)
@@ -27,10 +27,10 @@ function mockFetch({ rhizoAmount = '6316833', rhizoFail = false, blockrunAmount 
 
     if (!paid) {
       const accepts = isRhizo
-        ? [
+        ? (rhizoAccepts ?? [
             { scheme: 'exact', network: 'hedera:mainnet', amount: '3000', asset: '0.0.456858', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } },
             { scheme: 'exact', network: 'hedera:mainnet', amount: rhizoAmount, asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } },
-          ]
+          ])
         : [
             { scheme: 'exact', network: 'eip155:8453', amount: blockrunAmount, asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', payTo: '0xe9030014f5dae217d0a152f02a043567b16c1abf', maxTimeoutSeconds: 300 },
           ]
@@ -45,6 +45,14 @@ function mockFetch({ rhizoAmount = '6316833', rhizoFail = false, blockrunAmount 
 
     const tx = isRhizo ? '0.0.10571514@1796520000.000000001' : '0xabc123'
     const network = isRhizo ? 'hedera:mainnet' : 'eip155:8453'
+    if (isRhizo && rhizoSettledFail) {
+      return new Response('model error', {
+        status: 502,
+        headers: {
+          'payment-response': b64({ success: true, transaction: tx, network, payer: '0.0.10977550' }),
+        },
+      })
+    }
     const text = isRhizo ? 'rhizo answer' : 'blockrun answer'
     return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), {
       status: 200,
@@ -103,4 +111,47 @@ test('when both Rhizo and BlockRun fail, ask rejects so callers skip the note', 
       evmScheme: () => fakeScheme(),
     }),
   )
+})
+
+test('ask does not forward tinybar cap to BlockRun USDC, records exact selected offer, and avoids double-spend after settled failure', async () => {
+  // 1. Passing a Hedera tinybar cap must NOT widen BlockRun's $0.003 USDC cap to $6.50.
+  const overUsdc = mockFetch({ rhizoFail: true, blockrunAmount: '5000' })
+  await assert.rejects(
+    ask(agent, 'test prompt', {
+      cap: 6_500_000n,
+      fetch: overUsdc.fn,
+      hederaScheme: () => fakeScheme(),
+      evmScheme: () => fakeScheme(),
+    }),
+  )
+
+  // 2. When x402Client prefers authorization (6000000) over upfront (5000000), cost records the signed offer (6000000).
+  const mixed = mockFetch({
+    rhizoAccepts: [
+      { scheme: 'exact', network: 'hedera:mainnet', amount: '5000000', asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514', paymentFlow: 'upfront' } },
+      { scheme: 'exact', network: 'hedera:mainnet', amount: '6000000', asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } },
+    ],
+  })
+  const picked = await ask(agent, 'test prompt', {
+    fetch: mixed.fn,
+    hederaScheme: () => fakeScheme(),
+    evmScheme: () => { throw new Error('should not touch BlockRun') },
+  })
+  assert.equal(picked.cost.amount, '6000000')
+
+  // 3. If Rhizo settles upfront and then returns 502, ask does not double-spend on BlockRun and attaches the settled cost.
+  let blockrunCalled = false
+  const settledErr = mockFetch({ rhizoSettledFail: true })
+  await assert.rejects(
+    ask(agent, 'test prompt', {
+      fetch: settledErr.fn,
+      hederaScheme: () => fakeScheme(),
+      evmScheme: () => {
+        blockrunCalled = true
+        return fakeScheme()
+      },
+    }),
+    err => err.settled === true && err.cost?.tx === '0.0.10571514@1796520000.000000001' && err.cost?.vendor === 'rhizo',
+  )
+  assert.equal(blockrunCalled, false)
 })

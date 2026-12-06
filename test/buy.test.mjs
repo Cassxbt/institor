@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveBuyTarget } from '../scripts/buy.mjs'
+import { parseBuyArgs, resolveBuyTarget } from '../scripts/buy.mjs'
 import { paymentPreference } from '../src/ens/interop.mjs'
 import { chains, usdc } from '../src/config.mjs'
 
@@ -54,4 +54,13 @@ test('resolveBuyTarget refuses when x402 endpoint is missing or payment preferen
     resolveBuyTarget('scout.institor.eth', { ...stubEns({ pref: baseUsdcPref }), log: () => {} }),
     /HBAR on Hedera/i,
   )
+})
+
+test('parseBuyArgs validates role account, cap, and rejects unknown flags', () => {
+  const known = { parent: '0.0.10977549', 'agent-a': '0.0.10977550' }
+  assert.deepEqual(parseBuyArgs(['parent', 'scout.institor.eth'], known), { role: 'parent', target: 'scout.institor.eth', cap: 100_000_000n, send: false })
+  assert.deepEqual(parseBuyArgs(['scout', 'scout.institor.eth', '0.25', '--send'], known), { role: 'agent-a', target: 'scout.institor.eth', cap: 25_000_000n, send: true })
+  assert.throws(() => parseBuyArgs(['typo', 'scout.institor.eth'], known), /no Hedera account/i)
+  assert.throws(() => parseBuyArgs(['parent', 'scout.institor.eth', '--sent'], known), /unknown flag/i)
+  assert.throws(() => parseBuyArgs(['parent', 'scout.institor.eth', '0.0000000001'], known), /invalid cap/i)
 })

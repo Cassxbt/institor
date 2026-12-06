@@ -197,6 +197,10 @@ test('paid request carrying payment-signature skips the ENS status cache and ret
   const paid = await app.fetch(new Request('http://localhost/scout/read', { headers: { 'payment-signature': sig } }))
   assert.equal(paid.status, 410)
   assert.equal(settled, false)
+
+  // The live insolvent read also evicts the warm cache so immediate unpaid probes return 410 too.
+  const followUp = await app.fetch(new Request('http://localhost/scout/read'))
+  assert.equal(followUp.status, 410)
 })
 
 test('canary test route enforces the ENS gate (402 while solvent, 410 after shutdown) and stays out of production fleet lists', async () => {
@@ -258,6 +262,7 @@ test('production routes advertise valid x402 Bazaar discovery metadata while can
   assert.equal(scoutReqd.extensions.bazaar.info.output.example.verdict, 'agree')
   const scoutExtracted = extractDiscoveryInfo({ x402Version: 2, resource: scoutReqd.resource, extensions: scoutReqd.extensions }, scoutReqd.accepts[0], true)
   assert.equal(scoutExtracted?.resourceUrl, 'https://institor-inky.vercel.app/scout/read')
+  assert.deepEqual(scoutReqd.extensions.bazaar.schema.properties.output.properties.example.properties.pool.properties.hbarUsd.type, ['number', 'null'])
 
   const censorRes = await app.fetch(new Request('https://institor-inky.vercel.app/censor/check?account=0.0.10977550'))
   assert.equal(censorRes.status, 402)

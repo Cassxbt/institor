@@ -25,7 +25,8 @@ function defaultEnsReader() {
 export async function resolveBuyTarget(target, { readText, readRawData, log = console.log } = {}) {
   if (/^https?:\/\//i.test(target)) return { url: target, ens: null }
   const reader = readText && readRawData ? { readText, readRawData } : defaultEnsReader()
-  const [rawName, query = ''] = target.split('?')
+  const qi = target.indexOf('?')
+  const [rawName, query] = qi === -1 ? [target, ''] : [target.slice(0, qi), target.slice(qi + 1)]
   const name = normalize(rawName)
 
   const status = await reader.readText(name, 'agent-status')
@@ -52,25 +53,43 @@ function resolveRoleKey(arg) {
   return hit ? hit.key : arg
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const send = process.argv.includes('--send')
-  const args = process.argv.slice(2).filter(a => a !== '--send')
-  const [roleArg, target, capHbar = '1'] = args
+export function parseBuyArgs(argv, knownAccounts = accounts) {
+  let send = false
+  const pos = []
+  for (const a of argv) {
+    if (a === '--send') send = true
+    else if (a.startsWith('-')) throw new Error(`unknown flag: ${a}`)
+    else pos.push(a)
+  }
+  const [roleArg, target, capHbar = '1'] = pos
   if (!roleArg || !target) throw new Error('usage: node scripts/buy.mjs <role> <ens-name|https://url> [cap in HBAR] [--send]')
   const role = resolveRoleKey(roleArg)
+  if (!knownAccounts[role]) throw new Error(`${roleArg} (${role}) has no Hedera account id configured`)
   const capNum = Number(capHbar)
-  if (!(Number.isFinite(capNum) && capNum > 0)) throw new Error(`invalid cap: ${capHbar}`)
+  if (!(Number.isFinite(capNum) && capNum > 0 && capNum <= 1e9)) throw new Error(`invalid cap: ${capHbar}`)
   const cap = BigInt(Math.round(capNum * 1e8))
+  if (cap <= 0n) throw new Error(`invalid cap: ${capHbar}`)
+  return { role, target, cap, send }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { role, target, cap, send } = parseBuyArgs(process.argv.slice(2))
 
   const { url } = await resolveBuyTarget(target)
   if (!send) {
     const probe = await fetch(url, { signal: AbortSignal.timeout(15_000) })
     const header = probe.headers.get('payment-required')
     if (probe.status === 402 && header) {
-      const offer = decodePaymentRequiredHeader(header).accepts.find(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0')
-      if (offer) console.log(`quote: ${offer.amount} tinybars (${(Number(offer.amount) / 1e8).toFixed(6)} HBAR) to ${offer.payTo} (cap ${cap})`)
+      const offer = decodePaymentRequiredHeader(header).accepts?.find(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0')
+      if (offer) {
+        const status = BigInt(offer.amount) <= cap ? 'within cap' : 'OVER CAP'
+        console.log(`quote: ${offer.amount} tinybars (${(Number(offer.amount) / 1e8).toFixed(6)} HBAR) to ${offer.payTo} (cap ${cap}, ${status})`)
+      } else {
+        console.log('402 challenge has no hedera:mainnet HBAR offer')
+      }
     } else {
-      console.log(`probe status: ${probe.status}`)
+      const detail = (await probe.text()).slice(0, 200)
+      console.log(`probe status: ${probe.status}${detail ? ` ${detail}` : ''}`)
     }
     console.log('dry run; pass --send to pay')
     process.exit(0)
@@ -83,7 +102,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     .setSpendControls({ allowedAssets: [{ network: 'hedera:mainnet', asset: '0.0.0', maxAmountPerPayment: cap.toString() }] })
     .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0' && BigInt(a.amount) <= cap))
 
-  const res = await wrapFetchWithPayment(fetch, client)(url)
+  const res = await wrapFetchWithPayment(fetch, client)(url, { signal: AbortSignal.timeout(20_000) })
   const settlement = res.headers.get('payment-response')
   console.log('status', res.status)
   if (settlement) console.log('settlement', decodePaymentResponseHeader(settlement))

@@ -34,7 +34,7 @@ const NOTE_TIMEOUT_MS = 25_000
 // Small TTL caches, so repeat or unpaid requests cannot turn into unbounded upstream traffic.
 function ttlCache(ms, limit) {
   const map = new Map()
-  return (key, fn) => {
+  const getOrLoad = (key, fn) => {
     const hit = map.get(key)
     if (hit && Date.now() - hit.at < ms) return hit.value
     if (map.size >= limit) map.delete(map.keys().next().value)
@@ -42,6 +42,8 @@ function ttlCache(ms, limit) {
     map.set(key, { at: Date.now(), value })
     return value
   }
+  getOrLoad.evict = key => map.delete(key)
+  return getOrLoad
 }
 const reports = ttlCache(10 * MINUTE, 500)
 const reads = ttlCache(MINUTE / 2, 1)
@@ -57,16 +59,21 @@ function record(agent, entry) {
 // The agent buys its own inference for the note. If it cannot (no float, vendor down), the product
 // still ships without a note and says why: the agent throttles its own spending, it does not stop selling.
 async function note(agent, prompt) {
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(new Error('inference timed out')), NOTE_TIMEOUT_MS)
   try {
-    const r = await Promise.race([ask(agent, prompt), new Promise((_, reject) => setTimeout(() => reject(new Error('inference timed out')), NOTE_TIMEOUT_MS))])
+    const r = await ask(agent, prompt, { signal: ac.signal })
     waitUntil(record(agent, r.cost))
     const cost = r.cost.asset === '0.0.0'
       ? { hbar: Number(r.cost.amount) / 1e8, tx: r.cost.tx, chain: r.cost.chain, vendor: r.cost.vendor }
       : { usdc: Number(r.cost.amount) / 1e6, tx: r.cost.tx, chain: r.cost.chain, vendor: r.cost.vendor }
     return { text: r.text, paidBy: ensName(agent), cost }
   } catch (e) {
+    if (e?.settled && e?.cost) waitUntil(record(agent, e.cost))
     console.error('inference skipped', e.message)
     return { text: null, skipped: 'inference unavailable or out of float' }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -164,7 +171,7 @@ export const services = {
           properties: {
             at: { type: 'string' },
             block: { type: 'string' },
-            pool: { type: 'object', required: ['id', 'pair', 'hbarUsd'], properties: { id: { type: 'string' }, pair: { type: 'string' }, hbarUsd: { type: 'number' } } },
+            pool: { type: 'object', required: ['id', 'pair', 'hbarUsd'], properties: { id: { type: 'string' }, pair: { type: 'string' }, hbarUsd: { type: ['number', 'null'] } } },
             oracle: { type: 'object', required: ['name', 'hbarUsd', 'updatedAt'], properties: { name: { type: 'string' }, hbarUsd: { type: 'number' }, updatedAt: { type: 'integer' } } },
             thresholdBps: { type: 'number' },
             verdict: { type: 'string', enum: ['agree', 'diverged', 'oracle stale', 'pool invalid', 'oracle invalid'] },
@@ -389,7 +396,10 @@ export function createApp({
       } catch {
         return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
       }
-      if (status !== 'solvent') return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
+      if (status !== 'solvent') {
+        if (paying) statusCache.evict(name)
+        return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
+      }
       return (await s.validate(c, { accountExists })) ?? next()
     })
     app.use(path, paymentMiddleware({ [`GET ${path}`]: routes[`GET ${path}`] }, resourceServer))
