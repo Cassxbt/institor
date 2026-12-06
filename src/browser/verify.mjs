@@ -152,7 +152,7 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
 
   await check('solvency', 'Solvency verdict under the loss limit', async () => {
     const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
-    const same = v.status === claim.verdict.status && close(v.lossLimitUsd ?? 0, claim.verdict.lossLimitUsd ?? 0) && close(v.seedUsd ?? 0, claim.verdict.seedUsd ?? 0)
+    const same = v.status === claim.verdict.status && close(v.netUsd, claim.verdict.netUsd ?? v.netUsd) && close(v.lossLimitUsd ?? 0, claim.verdict.lossLimitUsd ?? 0) && close(v.seedUsd ?? 0, claim.verdict.seedUsd ?? 0)
     return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.` }
   })
 
@@ -161,9 +161,79 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
     return { verdict: VERDICTS.reported, detail: `${[...unverifiable].join(', ')}: funding window not readable within the page budget; their payments are excluded from revenue` }
   })
 
+  let ensStatus = null
   await check('ens-gate', `${name} is allowed to sell (agent-status on ENS)`, async () => {
-    const status = await ens.getEnsText({ name: normalize(name), key: 'agent-status' })
-    return { verdict: status === 'solvent' ? VERDICTS.ok : VERDICTS.reported, detail: `ENS says "${status}". The service refuses to sell unless it reads "solvent".` }
+    ensStatus = await ens.getEnsText({ name: normalize(name), key: 'agent-status' })
+    return { verdict: ensStatus === 'solvent' ? VERDICTS.ok : VERDICTS.reported, detail: `ENS says "${ensStatus}". The service refuses to sell unless it reads "solvent".` }
+  })
+
+  return { scope, rows, inScope, totals, unverifiable, ensStatus }
+}
+
+// Builds a tampered claim by inflating revenue and net income, then recomputing the solvency verdict
+// on the altered totals so both totals and solvency are tested against the browser's cached rows.
+export function dishonestClaim(claim, cached, extraUsd = 1) {
+  const totals = { ...claim.totals, revenueUsd: claim.totals.revenueUsd + extraUsd, netUsd: claim.totals.netUsd + extraUsd }
+  const verdict = evaluate({ rows: cached.inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
+  return { ...claim, totals, verdict }
+}
+
+// Re-runs the claim checks against already-fetched chain rows with zero network requests.
+export async function compareCached(label, claim, cached, onCheck) {
+  const name = `${label}.${fleet.parent.name}`
+  const { scope, rows, inScope, totals, unverifiable, ensStatus } = cached
+  const asOf = Date.parse(claim.at) / 1000
+
+  const sameScope = JSON.stringify(scope.hedera) === JSON.stringify(claim.scope.hedera) && scope.base.map(a => a.toLowerCase()).join() === claim.scope.base.map(a => a.toLowerCase()).join()
+  onCheck('scope', {
+    title: `${name} lists its accounts on ENS (ENSIP-28)`,
+    verdict: sameScope && scope.hedera.length ? VERDICTS.ok : VERDICTS.bad,
+    detail: `consent signatures verified in this browser: Hedera ${scope.hedera.join(', ') || 'none'}; Base ${scope.base.join(', ') || 'none'}`,
+  })
+
+  const hMine = rows.filter(r => r.chain === 'hedera:mainnet' && Number(r.time) <= asOf)
+  const hDiff = differences(hMine, claim.rows.filter(r => r.chain === 'hedera:mainnet'))
+  onCheck('hedera', {
+    title: 'Hedera rows rebuilt from the mirror node',
+    verdict: hDiff ? VERDICTS.bad : VERDICTS.ok,
+    detail: `${hMine.length} rows from ${scope.hedera.join(', ')}; ${hDiff ? `${hDiff} differ from the server` : 'every row matches the server, duplicates included'}`,
+  })
+
+  const bMine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= asOf)
+  const bDiff = differences(bMine, claim.rows.filter(r => r.chain === 'eip155:8453'))
+  onCheck('base', {
+    title: 'Base rows rebuilt from USDC transfer logs',
+    verdict: bDiff ? VERDICTS.bad : VERDICTS.ok,
+    detail: `${bMine.length} USDC transfers on Base; ${bDiff ? `${bDiff} differ from the server` : 'they match the server'}`,
+  })
+
+  const sameTotals = close(totals.revenueUsd, claim.totals.revenueUsd) && close(totals.costUsd, claim.totals.costUsd) && close(totals.netUsd, claim.totals.netUsd)
+  onCheck('totals', {
+    title: 'Revenue, cost and net income',
+    verdict: sameTotals ? VERDICTS.ok : VERDICTS.bad,
+    detail: `this browser: revenue ${usd(totals.revenueUsd)}, cost ${usd(totals.costUsd)}, net ${usd(totals.netUsd)}. Server: revenue ${usd(claim.totals.revenueUsd)}, cost ${usd(claim.totals.costUsd)}, net ${usd(claim.totals.netUsd)}`,
+  })
+
+  const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
+  const sameSolvency = v.status === claim.verdict.status && close(v.netUsd, claim.verdict.netUsd ?? v.netUsd) && close(v.lossLimitUsd ?? 0, claim.verdict.lossLimitUsd ?? 0) && close(v.seedUsd ?? 0, claim.verdict.seedUsd ?? 0)
+  onCheck('solvency', {
+    title: 'Solvency verdict under the loss limit',
+    verdict: sameSolvency ? VERDICTS.ok : VERDICTS.bad,
+    detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.`,
+  })
+
+  onCheck('lineage', {
+    title: 'Payers whose funding could not be read',
+    verdict: unverifiable.size ? VERDICTS.reported : VERDICTS.ok,
+    detail: unverifiable.size
+      ? `${[...unverifiable].join(', ')}: funding window not readable within the page budget; their payments are excluded from revenue`
+      : 'every sale payer and outbound counterparty was traced to a verdict in this browser',
+  })
+
+  onCheck('ens-gate', {
+    title: `${name} is allowed to sell (agent-status on ENS)`,
+    verdict: ensStatus === 'solvent' ? VERDICTS.ok : VERDICTS.reported,
+    detail: `ENS says "${ensStatus}". The service refuses to sell unless it reads "solvent".`,
   })
 }
 
