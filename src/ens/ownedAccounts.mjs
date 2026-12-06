@@ -1,4 +1,4 @@
-import { decodeAbiParameters, encodeAbiParameters, hashDomain, isAddressEqual, keccak256, recoverTypedDataAddress, sliceHex, stringToHex, getAddress } from 'viem'
+import { decodeAbiParameters, encodeAbiParameters, hashDomain, isAddress, isAddressEqual, keccak256, recoverTypedDataAddress, sliceHex, stringToHex, getAddress, zeroAddress } from 'viem'
 
 const MAX_VALIDITY = 2n * 365n * 86400n
 
@@ -41,7 +41,14 @@ export async function signConsent(signer, { recordsChainId, node, accountChainId
 // EOA path only; callers must route accounts with code through ERC-1271 first, as ENSIP-28 requires.
 export async function verifyConsent({ recordsChainId, node, accountChainId, account, proof, now = BigInt(Math.floor(Date.now() / 1000)) }) {
   if (!proof || proof === '0x') return false
-  const [expiresAt, signature] = decodeAbiParameters([{ type: 'uint256' }, { type: 'bytes' }], proof)
+  if (!account || !isAddress(account) || isAddressEqual(account, zeroAddress)) return false
+  let expiresAt
+  let signature
+  try {
+    ;[expiresAt, signature] = decodeAbiParameters([{ type: 'uint256' }, { type: 'bytes' }], proof)
+  } catch {
+    return false
+  }
   if (expiresAt === 0n || signature === '0x' || now >= expiresAt || expiresAt - now > MAX_VALIDITY) return false
   const recovered = await recoverTypedDataAddress({
     domain: domain(recordsChainId),
@@ -50,6 +57,6 @@ export async function verifyConsent({ recordsChainId, node, accountChainId, acco
     message: { node, accountChainId: BigInt(accountChainId), account, expiresAt },
     signature,
   }).catch(() => null)
-  return recovered !== null && isAddressEqual(recovered, account)
+  return recovered !== null && !isAddressEqual(recovered, zeroAddress) && isAddressEqual(recovered, account)
 }
 

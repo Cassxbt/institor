@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { namehash } from 'viem'
+import { encodeAbiParameters, namehash, zeroAddress } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { CONSENT_TYPEHASH, domainSeparator, signConsent, verifyConsent, encodeAccounts, decodeAccounts } from '../src/ens/ownedAccounts.mjs'
 
@@ -39,4 +39,17 @@ test('accounts list round-trips as 32-byte words', () => {
   const encoded = encodeAccounts(list)
   assert.equal((encoded.length - 2) / 2, 64)
   assert.deepEqual(decodeAccounts(encoded), list)
+})
+
+test('malformed proof returns false without throwing and zeroAddress is always rejected', async () => {
+  const signer = privateKeyToAccount(generatePrivateKey())
+  const node = namehash('scout.institor.eth')
+  const expiresAt = BigInt(Math.floor(Date.now() / 1000) + 86400 * 30)
+
+  for (const badProof of ['0x1234', '0xdeadbeef', 'not-hex']) {
+    assert.equal(await verifyConsent({ recordsChainId: 11155111, node, accountChainId: 295, account: signer.address, proof: badProof }), false)
+  }
+
+  const fakeSigProof = encodeAbiParameters([{ type: 'uint256' }, { type: 'bytes' }], [expiresAt, '0x' + '11'.repeat(65)])
+  assert.equal(await verifyConsent({ recordsChainId: 11155111, node, accountChainId: 295, account: zeroAddress, proof: fakeSigProof }), false)
 })
