@@ -348,6 +348,19 @@ a.chip:hover { color: var(--ink); border-color: rgba(237, 232, 221, 0.3); backgr
   .hashrain { display: none; }
 }
 
+@media (max-width: 600px) {
+  .panel-grid > div { min-width: 0; }
+  .agents-table th:nth-child(2), .agents-table td:nth-child(2) { display: none; }
+  .agents-table th, .agents-table td { padding-left: 14px; padding-right: 14px; }
+  .fleet-sum span, .market span { font-size: 10px; letter-spacing: 0.03em; }
+  .fleet-sum b, .market b { font-size: 17px; }
+  .fleet-sum div, .market div { padding: 14px; }
+  .feed li { padding: 10px 14px; }
+  .figs b { font-size: 18px; }
+  .facts { grid-template-columns: 76px 1fr; }
+  .closing { border-radius: 18px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
