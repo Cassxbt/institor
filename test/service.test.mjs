@@ -226,6 +226,9 @@ test('canary test route enforces the ENS gate (402 while solvent, 410 after shut
   assert.equal(variant.headers.get('payment-required'), null)
 
   status = 'insolvent'
+  // Same-instance unpaid probe on the test route reads ENS fresh and returns 410 immediately.
+  const closedUnpaid = await app.fetch(new Request('http://localhost/canary/ping'))
+  assert.equal(closedUnpaid.status, 410)
   const closed = await app.fetch(new Request('http://localhost/canary/ping', { headers: { 'payment-signature': 'e30=' } }))
   assert.equal(closed.status, 410)
 

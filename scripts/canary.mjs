@@ -12,6 +12,7 @@ import { decodePaymentRequiredHeader } from '@x402/core/http'
 import { SEPOLIA_RPC, SERVICE_URL, account, chains, ens, fleet, fleetEvm } from '../src/config.mjs'
 import { accounts, balanceOf, client as hederaClient, privateKey } from '../src/hedera.mjs'
 import { keyOf } from '../src/keys.mjs'
+import { read as readLedger } from '../src/ledger.mjs'
 import { booksOf } from '../src/books/fetch.mjs'
 import { evaluate } from '../src/solvency.mjs'
 import { RHIZO_ENDPOINT, RHIZO_MAX_TINYBARS, RHIZO_MODEL, askRhizo } from '../src/inference.mjs'
@@ -178,12 +179,15 @@ async function stageLedger(send) {
   }
 }
 
-async function stageEns(send) {
-  const state = readState()
+export async function stageEns(send, deps = {}) {
+  const getState = deps.readState ?? readState
+  const writeState = deps.saveState ?? saveState
+  const log = deps.log ?? console.log
+  const state = getState()
   if (!state.evm) throw new Error('run stage key first so deployments/canary.json has evm')
-  const sepoliaState = JSON.parse(readFileSync(SEPOLIA_STATE, 'utf8'))
-  const subRegistry = sepoliaState['subname registry']
-  const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
+  const subRegistry = deps.subRegistry ?? JSON.parse(readFileSync(SEPOLIA_STATE, 'utf8'))['subname registry']
+  const client = deps.client ?? createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
+  const readParent = deps.readParentLedger ?? (() => readLedger('parent'))
   const statusResource = BigInt(keccak256(stringToHex('agent-status')))
 
   const hasResolver = Boolean(state.resolver && (await client.getCode({ address: state.resolver })))
@@ -192,20 +196,32 @@ async function stageEns(send) {
     ? Boolean((await client.readContract({ address: state.resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, state.evm] })) & ROLE_SET_TEXT)
     : false
 
-  console.log(`${CANARY_NAME}:`)
-  console.log(`  resolver:  ${hasResolver ? state.resolver : 'will deploy new PermissionedResolver proxy'}`)
-  console.log(`  EAC role:  ${hasRole ? 'granted (agent-status only)' : 'will grant ROLE_SET_TEXT on agent-status only'}`)
-  console.log(`  subname:   ${registered !== zeroAddress ? `registered (${registered})` : `will register under ${subRegistry}`}`)
-  if (!send) return console.log('dry run; pass --send to deploy and register on Sepolia')
+  // Refuse ordinary provisioning once canary has been terminally shut down so reruns never restore a revoked role.
+  const parentEntries = await readParent()
+  const parentShutDown = parentEntries.some(e => e.type === 'shutdown' && e.agent === CANARY_NAME)
+  const ensStatus = registered !== zeroAddress && typeof client.getEnsText === 'function'
+    ? await client.getEnsText({ name: normalize(CANARY_NAME), key: 'agent-status' })
+    : null
+  const revokedAfterProvisioning = hasResolver && registered !== zeroAddress && !hasRole
+  if (parentShutDown || ensStatus === 'insolvent' || revokedAfterProvisioning) {
+    const why = parentShutDown ? 'parent ledger records shutdown' : ensStatus === 'insolvent' ? 'ENS agent-status is insolvent' : 'subname is registered with status role already revoked'
+    throw new Error(`${CANARY_NAME} is terminally shut down (${why}); refusing to re-provision or regrant roles`)
+  }
 
-  const parent = account(fleet.parent.key)
-  const canary = account('canary')
-  const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }), account: parent })
+  log(`${CANARY_NAME}:`)
+  log(`  resolver:  ${hasResolver ? state.resolver : 'will deploy new PermissionedResolver proxy'}`)
+  log(`  EAC role:  ${hasRole ? 'granted (agent-status only)' : 'will grant ROLE_SET_TEXT on agent-status only'}`)
+  log(`  subname:   ${registered !== zeroAddress ? `registered (${registered})` : `will register under ${subRegistry}`}`)
+  if (!send) return log('dry run; pass --send to deploy and register on Sepolia')
+
+  const parent = (deps.parentAccount ?? (() => account(fleet.parent.key)))()
+  const canary = (deps.canaryAccount ?? (() => account('canary')))()
+  const wallet = deps.wallet ?? createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }), account: parent })
   const sendTx = async (request, what) => {
     const hash = await wallet.writeContract(request)
     const receipt = await client.waitForTransactionReceipt({ hash })
     if (receipt.status !== 'success') throw new Error(`${what} reverted: ${hash}`)
-    console.log(`  ${what}: ${hash}`)
+    log(`  ${what}: ${hash}`)
     return receipt
   }
 
@@ -233,9 +249,9 @@ async function stageEns(send) {
       account: parent,
     })
     const receipt = await sendTx(request, `${CANARY_NAME} resolver deployed`)
-    const [log] = parseEventLogs({ abi: factoryAbi, eventName: 'ProxyDeployed', logs: receipt.logs })
-    resolver = log.args.proxyAddress
-    saveState({ ...state, resolver })
+    const [ev] = parseEventLogs({ abi: factoryAbi, eventName: 'ProxyDeployed', logs: receipt.logs })
+    resolver = ev.args.proxyAddress
+    writeState({ ...state, resolver })
   }
 
   if (!((await client.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, canary.address] })) & ROLE_SET_TEXT)) {

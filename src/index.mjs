@@ -395,13 +395,13 @@ export function createApp({
       const paying = Boolean(c.req.header('payment-signature') || c.req.header('x-payment'))
       let status
       try {
-        // Unpaid probes use the 60s cache; paid requests always read ENS live so a shutdown takes effect immediately.
-        status = await (paying ? readStatus(name) : statusCache(name, () => readStatus(name)))
+        // Production discovery probes use the 60s cache; paid requests and test routes always read ENS live.
+        status = await (paying || s.test ? readStatus(name) : statusCache(name, () => readStatus(name)))
       } catch {
         return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
       }
       if (status !== 'solvent') {
-        if (paying) statusCache.evict(name)
+        if (paying || s.test) statusCache.evict(name)
         return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
       }
       return (await s.validate(c, { accountExists })) ?? next()
