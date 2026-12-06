@@ -1,0 +1,174 @@
+// Recomputes an agent's books in the browser from public data and compares them with what the server
+// claims. Uses the same modules as the server (books, lineage, Base, solvency), so the two can only
+// disagree if the data or the server is wrong. Every check reports one of four verdicts.
+import { createPublicClient, http } from 'viem'
+import { sepolia, base } from 'viem/chains'
+import { normalize } from 'viem/ens'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, hederaAccounts } from '../config.mjs'
+import { buildBooks, usdPerHbar } from '../books/books.mjs'
+import { baseRows, usdcTransfers, BASE_RPC } from '../books/base.mjs'
+import { createLineage } from '../books/lineage.mjs'
+import { ownedAccounts } from '../ens/read.mjs'
+import { evaluate } from '../solvency.mjs'
+
+export const VERDICTS = { ok: 'recomputed', bad: 'mismatch', na: 'unavailable', reported: 'reported, not verified here' }
+
+const MIRROR = 'https://mainnet-public.mirrornode.hedera.com/api/v1'
+const isSystem = id => Number(id.split('.')[2]) <= 1000
+
+async function get(path, attempt = 0) {
+  const res = await fetch(`${MIRROR}${path}`)
+  if (res.status === 404) return null
+  if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+    await new Promise(r => setTimeout(r, 600 * 2 ** attempt))
+    return get(path, attempt + 1)
+  }
+  if (!res.ok) throw new Error(`mirror ${res.status}`)
+  return res.json()
+}
+
+async function pages(path) {
+  const out = []
+  while (path) {
+    const page = await get(path)
+    out.push(page)
+    path = page?.links?.next?.replace('/api/v1', '') ?? null
+  }
+  return out
+}
+
+async function ledgerOf(topic) {
+  const entries = []
+  for (const page of await pages(`/topics/${topic}/messages?limit=100&order=asc`))
+    for (const m of page.messages) {
+      try {
+        entries.push({ ...JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m.message), c => c.charCodeAt(0)))), sequence: m.sequence_number, at: m.consensus_timestamp })
+      } catch {
+        entries.push({ type: 'malformed', sequence: m.sequence_number })
+      }
+    }
+  return entries
+}
+
+const close = (a, b) => Math.abs(a - b) < 1e-9
+const usd = x => `$${x.toFixed(6)}`
+
+// onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
+export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
+  const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+  const baseClient = createPublicClient({ chain: base, transport: http(BASE_RPC) })
+  const name = `${label}.${fleet.parent.name}`
+  const check = async (id, title, fn) => {
+    onCheck(id, { title, verdict: 'running' })
+    try {
+      const { verdict, detail } = await fn()
+      onCheck(id, { title, verdict, detail })
+      return verdict
+    } catch (e) {
+      onCheck(id, { title, verdict: VERDICTS.na, detail: `could not run here: ${e.message}` })
+      return VERDICTS.na
+    }
+  }
+
+  let scope
+  await check('scope', `${name} lists its accounts on ENS (ENSIP-28)`, async () => {
+    const [h, b] = await Promise.all([ownedAccounts(ens, name, chains.hedera), ownedAccounts(ens, name, chains.base)])
+    const hedera = []
+    for (const { account, verified } of h) if (verified) hedera.push((await get(`/accounts/${account}?transactions=false`)).account)
+    scope = { hedera, base: b.filter(a => a.verified).map(a => a.account) }
+    const same = JSON.stringify(scope.hedera) === JSON.stringify(claim.scope.hedera) && scope.base.map(a => a.toLowerCase()).join() === claim.scope.base.map(a => a.toLowerCase()).join()
+    return { verdict: same && scope.hedera.length ? VERDICTS.ok : VERDICTS.bad, detail: `consent signatures verified in this browser: Hedera ${scope.hedera.join(', ') || 'none'}; Base ${scope.base.join(', ') || 'none'}` }
+  })
+  if (!scope) return
+
+  const roots = new Set([...Object.values(hederaAccounts), ...builderWallets.hedera])
+  const evmRoots = new Set([...Object.values(fleetEvm), ...builderWallets.evm])
+  const ledger = await ledgerOf(ledgerTopic)
+  const rows = []
+  const unverifiable = new Set()
+
+  await check('hedera', 'Hedera rows rebuilt from the mirror node', async () => {
+    const lineage = createLineage(get)
+    for (const account of scope.hedera) {
+      const created = (await get(`/accounts/${account}?transactions=false`)).created_timestamp
+      const txs = (await pages(`/transactions?account.id=${account}&limit=100&order=asc&timestamp=gte:${created}`)).flatMap(p => p.transactions)
+      const rates = new Map()
+      for (const t of txs) {
+        const hour = Math.floor(Number(t.consensus_timestamp) / 3600)
+        if (!rates.has(hour)) rates.set(hour, usdPerHbar(await get(`/network/exchangerate?timestamp=${t.consensus_timestamp}`)))
+      }
+      const largest = new Map()
+      for (const t of txs)
+        for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
+          if (!isSystem(e.account) && !scope.hedera.includes(e.account)) largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? 0 : Math.abs(e.amount)))
+      const traces = {}
+      for (const [a, v] of largest) if (v >= 1000) traces[a] = await lineage.trace(a, roots)
+      for (const [a, t] of Object.entries(traces)) if (t.unverifiable) unverifiable.add(a)
+      const books = buildBooks({ agent: account, txs, ledger, isRelated: a => Boolean(traces[a]?.related), isUnverified: a => Boolean(traces[a]?.unverifiable), rateAt: ts => rates.get(Math.floor(Number(ts) / 3600)) })
+      rows.push(...books.rows.map(r => ({ ...r, chain: 'hedera:mainnet' })))
+    }
+    const asOf = Date.parse(claim.at) / 1000
+    const mine = rows.filter(r => r.chain === 'hedera:mainnet' && Number(r.time) <= asOf)
+    const theirs = claim.rows.filter(r => r.chain === 'hedera:mainnet')
+    const key = r => `${r.tx}|${r.kind}|${r.counterparty}|${r.amount}`
+    const missing = theirs.filter(r => !mine.some(m => key(m) === key(r))).length + mine.filter(m => !theirs.some(r => key(m) === key(r))).length
+    return { verdict: missing ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} rows from ${scope.hedera.join(', ')}; ${missing ? `${missing} differ from the server` : 'every row matches the server'}` }
+  })
+
+  await check('base', 'Base rows rebuilt from USDC transfer logs', async () => {
+    for (const address of scope.base) {
+      const transfers = await usdcTransfers(address, BASE_GENESIS_BLOCK, baseClient)
+      rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }))
+    }
+    const mine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= Date.parse(claim.at) / 1000)
+    const theirs = claim.rows.filter(r => r.chain === 'eip155:8453')
+    const same = mine.length === theirs.length && mine.every(m => theirs.some(r => r.tx === m.tx && r.kind === m.kind && String(r.amount) === String(m.amount)))
+    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${mine.length} USDC transfers on Base; ${same ? 'they match the server' : 'they differ from the server'}` }
+  })
+
+  // The server's claim is cached; compare only what had happened when it was computed.
+  const asOf = Date.parse(claim.at) / 1000
+  const inScope = rows.filter(r => Number(r.time) <= asOf)
+  const sum = pred => inScope.filter(pred).reduce((a, r) => a + r.usd, 0)
+  const totals = { revenueUsd: sum(r => r.kind === 'revenue'), costUsd: -sum(r => r.kind === 'cost') }
+  totals.netUsd = totals.revenueUsd - totals.costUsd
+
+  await check('totals', 'Revenue, cost and net income', async () => {
+    const same = close(totals.revenueUsd, claim.totals.revenueUsd) && close(totals.costUsd, claim.totals.costUsd) && close(totals.netUsd, claim.totals.netUsd)
+    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `this browser: revenue ${usd(totals.revenueUsd)}, cost ${usd(totals.costUsd)}, net ${usd(totals.netUsd)}. Server: revenue ${usd(claim.totals.revenueUsd)}, cost ${usd(claim.totals.costUsd)}, net ${usd(claim.totals.netUsd)}` }
+  })
+
+  await check('solvency', 'Solvency verdict under the loss limit', async () => {
+    const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, scope.hedera[0], fleetEvm.parent)
+    const same = v.status === claim.verdict.status
+    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.` }
+  })
+
+  await check('lineage', 'Payers whose funding could not be read', async () => {
+    if (!unverifiable.size) return { verdict: VERDICTS.ok, detail: 'every counterparty above dust was traced to a verdict in this browser' }
+    return { verdict: VERDICTS.reported, detail: `${[...unverifiable].join(', ')}: funding window not readable within the page budget; their payments are excluded from revenue` }
+  })
+
+  await check('ens-gate', `${name} is allowed to sell (agent-status on ENS)`, async () => {
+    const status = await ens.getEnsText({ name: normalize(name), key: 'agent-status' })
+    return { verdict: status === 'solvent' ? VERDICTS.ok : VERDICTS.reported, detail: `ENS says "${status}". The service refuses to sell unless it reads "solvent".` }
+  })
+}
+
+export async function verifySpec(parentLedgerTopic, onCheck) {
+  onCheck('spec', { title: 'The rules on this site are the rules anchored on Hedera', verdict: 'running' })
+  try {
+    const bytes = new Uint8Array(await (await fetch('/api/spec')).arrayBuffer())
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('')
+    const anchors = (await ledgerOf(parentLedgerTopic)).filter(e => e.type === 'spec')
+    const hit = anchors.find(a => a.sha256 === digest)
+    onCheck('spec', {
+      title: 'The rules on this site are the rules anchored on Hedera',
+      verdict: hit ? VERDICTS.ok : VERDICTS.bad,
+      detail: hit ? `sha256 ${digest.slice(0, 16)}… matches anchor #${hit.sequence} on the parent's ledger (commit ${hit.commit.slice(0, 7)})` : `sha256 ${digest.slice(0, 16)}… matches none of the ${anchors.length} anchors on the parent's ledger`,
+    })
+  } catch (e) {
+    onCheck('spec', { title: 'The rules on this site are the rules anchored on Hedera', verdict: VERDICTS.na, detail: `could not run here: ${e.message}` })
+  }
+}
+

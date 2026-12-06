@@ -3,11 +3,9 @@ import { keyOf } from './keys.mjs'
 
 export const MIRROR = 'https://mainnet-public.mirrornode.hedera.com/api/v1'
 
-export const accounts = {
-  parent: '0.0.10977549',
-  'agent-a': '0.0.10977550',
-  'agent-b': '0.0.10977857',
-}
+import { hederaAccounts as accounts } from './config.mjs'
+
+export { accounts }
 
 export const evmAddress = role => keyOf(role).evmAddress
 export const privateKey = role => PrivateKey.fromStringECDSA(keyOf(role).privateKey.slice(2))
