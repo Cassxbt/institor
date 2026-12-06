@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeFunctionData } from 'viem'
@@ -151,4 +152,13 @@ test('rerun after partial Base sweep failure preserves Hedera sweep tx and skips
   assert.deepEqual(shutdown.ens, ['0xens1'])
   assert.equal(shutdown.hedera_sweep, '0.0.10977857@1796522000.000000001')
   assert.equal(shutdown.base_sweep, '0xbase_sweep_2')
+})
+
+test('reaper workflow restricts permissions, pins actions to commit SHAs, and skips npm lifecycle scripts', () => {
+  const yml = readFileSync(new URL('../.github/workflows/reaper.yml', import.meta.url), 'utf8')
+  assert.match(yml, /^permissions:\s*\n\s+contents:\s*read\b/m)
+  const uses = [...yml.matchAll(/uses:\s*([^\s#]+)/g)].map(m => m[1])
+  assert.ok(uses.length >= 2, 'expected at least two GitHub Actions uses lines')
+  for (const ref of uses) assert.match(ref, /^[^@]+@[0-9a-f]{40}$/, `action not pinned to full commit SHA: ${ref}`)
+  assert.match(yml, /\bnpm ci --ignore-scripts\b/)
 })
