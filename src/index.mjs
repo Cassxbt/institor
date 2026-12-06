@@ -58,7 +58,10 @@ async function note(agent, prompt) {
   try {
     const r = await Promise.race([ask(agent, prompt), new Promise((_, reject) => setTimeout(() => reject(new Error('inference timed out')), NOTE_TIMEOUT_MS))])
     waitUntil(record(agent, r.cost))
-    return { text: r.text, paidBy: ensName(agent), cost: { usdc: Number(r.cost.amount) / 1e6, tx: r.cost.tx, chain: r.cost.chain } }
+    const cost = r.cost.asset === '0.0.0'
+      ? { hbar: Number(r.cost.amount) / 1e8, tx: r.cost.tx, chain: r.cost.chain, vendor: r.cost.vendor }
+      : { usdc: Number(r.cost.amount) / 1e6, tx: r.cost.tx, chain: r.cost.chain, vendor: r.cost.vendor }
+    return { text: r.text, paidBy: ensName(agent), cost }
   } catch (e) {
     console.error('inference skipped', e.message)
     return { text: null, skipped: 'inference unavailable or out of float' }
