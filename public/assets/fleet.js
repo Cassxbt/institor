@@ -128,7 +128,7 @@ const describe = e =>
   e.type === 'spec' ? [el('b', {}, 'Rules anchored'), ` sha256 ${e.sha256.slice(0, 10)}…`]
   : e.type === 'verdict' ? [el('b', {}, e.agent.split('.')[0]), ` ${e.status}, net ${usd(Number(e.net_usd))}, headroom ${usd(Number(e.headroom_usd))}`]
   : e.type === 'shutdown' ? [el('b', {}, e.agent.split('.')[0]), ' shut down: ENS revoked, funds swept']
-  : e.type === 'sweep' ? [el('b', {}, e.agent.split('.')[0]), ' late funds swept']
+  : e.type === 'sweep' ? [el('b', {}, e.agent.split('.')[0]), e.partial ? ' shutdown in progress: partial sweep recorded' : ' late funds swept']
   : e.type === 'note' ? ['Note: ', e.text]
   : [e.type]
 

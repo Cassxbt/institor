@@ -12,6 +12,7 @@ import { Hbar, TransferTransaction } from '@hashgraph/sdk'
 import { SEPOLIA_RPC, account, activeTestAgents, fleet, fleetEvm } from '../src/config.mjs'
 import { accounts, client as hederaClient, mirror } from '../src/hedera.mjs'
 import { append, read } from '../src/ledger.mjs'
+import { normalizeTxId } from '../src/books/books.mjs'
 import { booksOf as defaultBooksOf } from '../src/books/fetch.mjs'
 import { evaluate } from '../src/solvency.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
@@ -26,8 +27,10 @@ const TEXT_CHANGED_TOPIC = '0x14cf4389d9a790cb32a054e033d7e3d3b78119dee4fea3c098
 const STATUS_RESOURCE_HEX = keccak256(stringToHex('agent-status'))
 const ENS_LOG_LOOKBACK_BLOCKS = 10_000n
 const PERMANENT_TOKEN_ERRORS = /\b(ACCOUNT_FROZEN_FOR_TOKEN|ACCOUNT_KYC_NOT_GRANTED_FOR_TOKEN|TOKEN_WAS_DELETED|TOKEN_IS_PAUSED|ACCOUNT_DELETED)\b/i
+const HEDERA_STATUS_CODE = /\b([A-Z]{2,}(?:_[A-Z0-9]+){2,})\b/
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
-const dedupeTokenSweeps = list => [...new Map(list.map(t => [t.tx, t])).values()]
+const shortReason = msg => String(msg).match(HEDERA_STATUS_CODE)?.[1] ?? String(msg).slice(0, 80)
+const dedupeTokenSweeps = list => [...new Map(list.map(t => [normalizeTxId(t.tx), t])).values()]
 
 function defaultEns() {
   const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
@@ -90,6 +93,7 @@ export async function sweepHederaAccount(
     sendTokenTransfer,
     sendHbarTransfer,
     allowRestricted = false,
+    skipTokens = new Set(),
   } = {},
 ) {
   if (!accountId) return {}
@@ -103,7 +107,7 @@ export async function sweepHederaAccount(
     const page = await mirrorGet(path)
     for (const t of page?.tokens ?? []) {
       const bal = BigInt(t.balance ?? 0)
-      if (bal > 0n) tokens.push({ tokenId: t.token_id, balance: bal })
+      if (bal > 0n && !skipTokens.has(t.token_id)) tokens.push({ tokenId: t.token_id, balance: bal })
     }
     path = page?.links?.next?.replace('/api/v1', '') ?? null
   }
@@ -132,8 +136,9 @@ export async function sweepHederaAccount(
         tokenSweeps.push({ token: tokenId, amount: balance.toString(), tx: txId })
       } catch (e) {
         const recoverable = !PERMANENT_TOKEN_ERRORS.test(e.message)
-        failedTokens.push({ token: tokenId, amount: balance.toString(), reason: e.message, recoverable })
-        log(`  HTS sweep failed for ${tokenId} (${recoverable ? 'recoverable' : 'restricted'}): ${e.message}`)
+        const reason = shortReason(e.message)
+        failedTokens.push({ token: tokenId, amount: balance.toString(), reason, recoverable })
+        log(`  HTS sweep failed for ${tokenId} (${recoverable ? 'recoverable' : 'restricted'}): ${reason}`)
       }
     }
     if (tokenSweeps.length) record.tokenSweeps = tokenSweeps
@@ -188,9 +193,9 @@ async function defaultSweepBase(agent) {
 function priorProgress(parentEntries, name) {
   const partials = parentEntries.filter(e => e.type === 'sweep' && e.partial && e.agent === name)
   const ens = [...new Set(partials.flatMap(e => (Array.isArray(e.ens) ? e.ens : [])))]
-  const hederaSweep = partials.map(e => e.hedera_sweep).find(Boolean) ?? null
-  const tokenSweeps = partials.flatMap(e => (Array.isArray(e.token_sweeps) ? e.token_sweeps : []))
-  const baseSweep = partials.map(e => e.base_sweep).find(Boolean) ?? null
+  const hederaSweep = partials.map(e => e.hedera_sweep).filter(Boolean).at(-1) ?? null
+  const tokenSweeps = dedupeTokenSweeps(partials.flatMap(e => (Array.isArray(e.token_sweeps) ? e.token_sweeps : [])))
+  const baseSweep = partials.map(e => e.base_sweep).filter(Boolean).at(-1) ?? null
   return { ens, hederaSweep, tokenSweeps, baseSweep }
 }
 
@@ -218,7 +223,8 @@ async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sw
   if (calls.length) ensTx = await ens.sendMulticall(resolver, calls)
   let allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
   if (!calls.length && !allEns.length && ens.findShutdownTxs) {
-    const found = await ens.findShutdownTxs(resolver).catch(() => [])
+    // Propagate Sepolia RPC errors so a transient outage retries instead of cementing ens: [].
+    const found = await ens.findShutdownTxs(resolver)
     allEns = [...new Set([...allEns, ...found])]
   }
 
@@ -230,7 +236,7 @@ async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sw
     const partialTokens = dedupeTokenSweeps([...prior.tokenSweeps, ...(e.partialHedera?.tokenSweeps ?? [])])
     const partialHbar = e.partialHedera?.hederaSweep ?? prior.hederaSweep ?? null
     const failedTokens = e.partialHedera?.failedTokens ?? []
-    if (ensTx || e.partialHedera?.hederaSweep || e.partialHedera?.tokenSweeps?.length || failedTokens.length) {
+    if (allEns.length || partialHbar || partialTokens.length || failedTokens.length) {
       await appendParent({
         type: 'sweep',
         agent: name,
@@ -244,7 +250,9 @@ async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sw
     throw e
   }
 
-  const reconciled = reconcileSweepsFromBooks(books, parentHedera, parentEvm)
+  // Only backfill outbound transfers from public books when recovering an interrupted shutdown.
+  const recovering = !calls.length || Boolean(prior.ens.length || prior.hederaSweep || prior.tokenSweeps.length)
+  const reconciled = recovering ? reconcileSweepsFromBooks(books, parentHedera, parentEvm) : { hederaSweep: null, tokenSweeps: [], baseSweep: null }
   const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? reconciled.hederaSweep ?? null
   const tokenSweeps = dedupeTokenSweeps([...prior.tokenSweeps, ...(hedera.tokenSweeps ?? []), ...reconciled.tokenSweeps])
   const restrictedTokens = hedera.restrictedTokens ?? []
@@ -254,8 +262,8 @@ async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sw
     try {
       base = await sweepBase(agent)
     } catch (e) {
-      // Persist completed ENS + Hedera sweep receipts before failing so the next retry never loses them.
-      if (ensTx || hedera.hederaSweep || hedera.tokenSweeps?.length) {
+      // Persist completed or reconciled ENS + Hedera sweep receipts before failing so retries never lose them.
+      if (allEns.length || hederaSweep || tokenSweeps.length) {
         await appendParent({
           type: 'sweep',
           agent: name,
@@ -316,15 +324,16 @@ export async function runReaper({
   evmOf = a => fleetEvm[a.key] ?? account(a.key).address,
   booksOf = defaultBooksOf,
   readParentLedger = () => read('parent'),
-  appendParent = entry => append(parentLedger, entry),
+  // Submit final shutdown once (no blind fresh-TransactionId retries on getReceipt timeout) so a slow receipt never duplicates it.
+  appendParent = entry => append(parentLedger, entry, entry.type === 'shutdown' ? 1 : 4),
   ens = defaultEns(),
-  sweepHedera = (agent, log) => sweepHederaAccount(agent, log, { allowRestricted }),
+  sweepHedera = (agent, log, opts) => sweepHederaAccount(agent, log, { allowRestricted, ...opts }),
   sweepBase = defaultSweepBase,
   log = console.log,
   error = console.error,
 } = {}) {
   const parentEntries = await readParentLedger()
-  const finished = new Set(parentEntries.filter(e => e.type === 'shutdown').map(e => e.agent))
+  const shutdownByAgent = new Map(parentEntries.filter(e => e.type === 'shutdown').map(e => [e.agent, e]))
   const errors = []
 
   for (const agent of agents) {
@@ -348,21 +357,43 @@ export async function runReaper({
         })
       if (verdict.status !== 'insolvent' && status !== 'insolvent') continue
 
-      if (!finished.has(name)) {
+      const priorShutdown = shutdownByAgent.get(name)
+      if (!priorShutdown) {
         const stmt = await shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, readParentLedger, evmOf, parentHedera, parentEvm, log })
         log(`${name}: shut down`, stmt)
       } else {
-        const hedera = await sweepHedera(agent, log)
-        const base = hasBase ? await sweepBase(agent) : {}
-        if (hedera.hederaSweep || hedera.tokenSweeps?.length || base.baseSweep) {
+        // Skip permanently restricted tokens already acknowledged on the shutdown statement so cron runs do not wedge.
+        const skipTokens = new Set((priorShutdown.restricted_tokens ?? []).map(t => t.token))
+        let hedera = {}
+        let hederaErr = null
+        try {
+          hedera = await sweepHedera(agent, log, { skipTokens })
+        } catch (e) {
+          hederaErr = e
+          hedera = e.partialHedera ?? {}
+        }
+        let base = {}
+        let baseErr = null
+        if (hasBase) {
+          try {
+            base = await sweepBase(agent)
+          } catch (e) {
+            baseErr = e
+          }
+        }
+        if (hedera.hederaSweep || hedera.tokenSweeps?.length || hedera.failedTokens?.length || hedera.restrictedTokens?.length || base.baseSweep) {
           log(`${name}: late sweep`, await appendParent({
             type: 'sweep',
             agent: name,
             hedera_sweep: hedera.hederaSweep ?? null,
             ...(hedera.tokenSweeps?.length && { token_sweeps: hedera.tokenSweeps }),
+            ...(hedera.failedTokens?.length && { failed_tokens: hedera.failedTokens }),
+            ...(hedera.restrictedTokens?.length && { restricted_tokens: hedera.restrictedTokens }),
             base_sweep: base.baseSweep ?? null,
           }))
         }
+        if (hederaErr) throw hederaErr
+        if (baseErr) throw baseErr
       }
     } catch (e) {
       error(`${name}: ${e.message}`)

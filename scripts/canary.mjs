@@ -190,10 +190,12 @@ export async function stageEns(send, deps = {}) {
   const readParent = deps.readParentLedger ?? (() => readLedger('parent'))
   const statusResource = BigInt(keccak256(stringToHex('agent-status')))
 
-  const hasResolver = Boolean(state.resolver && (await client.getCode({ address: state.resolver })))
   const registered = await client.readContract({ address: subRegistry, abi: registryAbi, functionName: 'getResolver', args: ['canary'] })
+  const resolverAddr = state.resolver ?? (registered !== zeroAddress ? registered : null)
+  const resolverCode = resolverAddr ? await client.getCode({ address: resolverAddr }) : null
+  const hasResolver = Boolean(resolverCode && resolverCode !== '0x')
   const hasRole = hasResolver
-    ? Boolean((await client.readContract({ address: state.resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, state.evm] })) & ROLE_SET_TEXT)
+    ? Boolean((await client.readContract({ address: resolverAddr, abi: resolverAbi, functionName: 'roles', args: [statusResource, state.evm] })) & ROLE_SET_TEXT)
     : false
 
   // Refuse ordinary provisioning once canary has been terminally shut down so reruns never restore a revoked role.
@@ -209,7 +211,7 @@ export async function stageEns(send, deps = {}) {
   }
 
   log(`${CANARY_NAME}:`)
-  log(`  resolver:  ${hasResolver ? state.resolver : 'will deploy new PermissionedResolver proxy'}`)
+  log(`  resolver:  ${hasResolver ? resolverAddr : 'will deploy new PermissionedResolver proxy'}`)
   log(`  EAC role:  ${hasRole ? 'granted (agent-status only)' : 'will grant ROLE_SET_TEXT on agent-status only'}`)
   log(`  subname:   ${registered !== zeroAddress ? `registered (${registered})` : `will register under ${subRegistry}`}`)
   if (!send) return log('dry run; pass --send to deploy and register on Sepolia')
@@ -225,7 +227,7 @@ export async function stageEns(send, deps = {}) {
     return receipt
   }
 
-  let resolver = hasResolver ? state.resolver : null
+  let resolver = hasResolver ? resolverAddr : null
   if (!resolver) {
     const texts = {
       alias: 'Canary (test agent)',

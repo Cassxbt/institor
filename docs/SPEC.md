@@ -95,7 +95,7 @@ What the code enforces today, and what is still being built. This section change
 | Revenue, intercompany, unverified, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
 | Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned roots only |
 | Cost entries matched to Hedera and Base payments | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
-| Loss limit, verdicts and atomic shutdown | Built (`scripts/reaper.mjs`): single-tx ENS multicall + HTS/HBAR/Base sweep; `scripts/canary.mjs` creates a labelled test agent (`canary.institor.eth`) for live on-chain shutdown outside production totals |
-| Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`), with fresh ENS check on requests carrying a payment signature |
+| Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`): single-tx ENS multicall + multi-step HTS/HBAR/Base sweeps and HCS reconciliation; `scripts/canary.mjs` creates a labelled test agent (`canary.institor.eth`) outside production totals |
+| Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`), with fresh ENS check on requests carrying a payment signature and on test-agent routes |
 | Scheduled reaper runs | Built (hourly GitHub Actions, best effort) |
 | Spawn from retained earnings | Not built yet |

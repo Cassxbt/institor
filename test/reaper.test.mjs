@@ -477,3 +477,105 @@ test('final HCS outage preserves ENS and sweep receipts via partial fallback AND
   assert.equal((await runReaper(deps3)).errors.length, 0)
   assert.equal(entries3.filter(e => e.type === 'shutdown').length, 1)
 })
+
+test('late sweep preserves partial Hedera receipts, still sweeps Base, and skips previously acknowledged restricted tokens', async () => {
+  const ens = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  const agent = { key: 'agent-b', label: 'censor' }
+  const books = {
+    scope: { hedera: ['0.0.10977857'], base: ['0x690932b5ec8c7a6078e3d106a1f90d3742b0b788'] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+
+  // Case 1: Late HTS token fails after HBAR sweeps -> HBAR receipt + failed_tokens still recorded AND Base sweep still runs!
+  const entries1 = [{ type: 'shutdown', agent: 'censor.institor.eth', ens: ['0xens1'], hedera_sweep: 'old', base_sweep: null }]
+  let baseCalled = 0
+  const res1 = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+    booksOf: async () => books, readParentLedger: async () => [...entries1],
+    appendParent: async e => (entries1.push(e), e), ens,
+    sweepHedera: (a, log, opts) => sweepHederaAccount(a, log, {
+      ...opts,
+      accountId: '0.0.10977857',
+      parentAccountId: PARENT_HEDERA,
+      mirrorGet: async p => (p.includes('/tokens') ? { tokens: [{ token_id: '0.0.456858', balance: 5000 }] } : { balance: { balance: 20_000_000 } }),
+      openClient: () => ({ close() {} }),
+      sendTokenTransfer: async () => { throw new Error('TOKEN_NOT_ASSOCIATED_TO_ACCOUNT') },
+      sendHbarTransfer: async () => '0.0.10977857@1796529000.000000001',
+    }),
+    sweepBase: async () => { baseCalled++; return { baseSweep: '0xlatebase' } },
+    log: () => {}, error: () => {},
+  })
+  assert.equal(res1.errors.length, 1)
+  assert.equal(baseCalled, 1)
+  const lateSweep = entries1.find(e => e.type === 'sweep')
+  assert.ok(lateSweep)
+  assert.equal(lateSweep.hedera_sweep, '0.0.10977857@1796529000.000000001')
+  assert.equal(lateSweep.base_sweep, '0xlatebase')
+  assert.equal(lateSweep.failed_tokens[0].token, '0.0.456858')
+
+  // Case 2: Previously acknowledged restricted token on shutdown is skipped on subsequent cron runs without --allow-restricted!
+  const entries2 = [{ type: 'shutdown', agent: 'censor.institor.eth', ens: ['0xens1'], hedera_sweep: 'old', restricted_tokens: [{ token: '0.0.777777', amount: '1', reason: 'ACCOUNT_FROZEN_FOR_TOKEN', recoverable: false }], base_sweep: null }]
+  let clientOpened = 0
+  const res2 = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+    booksOf: async () => books, readParentLedger: async () => [...entries2],
+    appendParent: async e => (entries2.push(e), e), ens,
+    sweepHedera: (a, log, opts) => sweepHederaAccount(a, log, {
+      ...opts,
+      accountId: '0.0.10977857',
+      parentAccountId: PARENT_HEDERA,
+      mirrorGet: async p => (p.includes('/tokens') ? { tokens: [{ token_id: '0.0.777777', balance: 1 }] } : { balance: { balance: 1_000_000 } }),
+      openClient: () => { clientOpened++; return { close() {} } },
+      sendTokenTransfer: async () => { throw new Error('ACCOUNT_FROZEN_FOR_TOKEN') },
+    }),
+    sweepBase: async () => ({}),
+    log: () => {}, error: () => {},
+  })
+  assert.equal(res2.errors.length, 0)
+  assert.equal(clientOpened, 0)
+})
+
+test('retry deduplicates SDK vs Mirror Node token tx ids, keeps latest prior sweep, and propagates findShutdownTxs RPC errors', async () => {
+  const ens = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const booksWithMirrorSweep = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: '0.0.456858', amount: -5000n, usd: -0.005, tx: '0.0.9990001-1796523000-000000001', time: '30' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+  const entries = [
+    { type: 'sweep', partial: true, agent: 'canary.institor.eth', ens: ['0xens1'], hedera_sweep: '0.0.9990001@1796523001.000000001', token_sweeps: [{ token: '0.0.456858', amount: '5000', tx: '0.0.9990001@1796523000.000000001' }] },
+    { type: 'sweep', partial: true, agent: 'canary.institor.eth', ens: ['0xens1'], hedera_sweep: '0.0.9990001@1796523002.000000001', token_sweeps: [{ token: '0.0.456858', amount: '5000', tx: '0.0.9990001@1796523000.000000001' }] },
+  ]
+  const res = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => booksWithMirrorSweep, readParentLedger: async () => [...entries],
+    appendParent: async e => (entries.push(e), e), ens,
+    sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(res.errors.length, 0)
+  const stmt = entries.find(e => e.type === 'shutdown')
+  assert.equal(stmt.token_sweeps.length, 1)
+  assert.equal(stmt.hedera_sweep, '0.0.9990001@1796523002.000000001')
+
+  // Transient Sepolia RPC error in findShutdownTxs must fail the retry instead of cementing ens: [].
+  const ensErr = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  ensErr.findShutdownTxs = async () => { throw new Error('Sepolia RPC 503') }
+  const entriesErr = []
+  const errRes = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => booksWithMirrorSweep, readParentLedger: async () => [...entriesErr],
+    appendParent: async e => (entriesErr.push(e), e), ens: ensErr,
+    sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(errRes.errors.length, 1)
+  assert.equal(entriesErr.some(e => e.type === 'shutdown'), false)
+})
