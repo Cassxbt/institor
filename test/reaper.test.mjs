@@ -1,0 +1,154 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { decodeFunctionData } from 'viem'
+import { runReaper } from '../scripts/reaper.mjs'
+import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
+
+const PARENT_HEDERA = '0.0.10977549'
+const PARENT_EVM = '0xba9471bd0ead852afd9c573f656645df24c1f46a'
+const CANARY_EVM = '0x1111111111111111111111111111111111111111'
+
+function fakeEns({ roleBit = ROLE_SET_TEXT, status = 'solvent', endpoints = { 'agent-endpoint[x402]': 'https://example.com/canary/ping', 'agent-endpoint[web]': 'https://example.com' } } = {}) {
+  const state = { roleBit, status, endpoints: { ...endpoints } }
+  const multicalls = []
+  return {
+    state,
+    multicalls,
+    getResolver: async () => '0x2222222222222222222222222222222222222222',
+    readRoles: async () => state.roleBit,
+    readText: async (_name, key) => (key === 'agent-status' ? state.status : state.endpoints[key] ?? ''),
+    sendMulticall: async (_resolver, calls) => {
+      multicalls.push(calls)
+      for (const data of calls) {
+        const { functionName, args } = decodeFunctionData({ abi: resolverAbi, data })
+        if (functionName === 'revokeRoles') state.roleBit = 0n
+        if (functionName === 'setText') {
+          const [, key, val] = args
+          if (key === 'agent-status') state.status = val
+          else state.endpoints[key] = val
+        }
+      }
+      return `0xens${multicalls.length}`
+    },
+  }
+}
+
+test('reaper shuts down an insolvent test agent with no Base scope in one atomic multicall', async () => {
+  const ens = fakeEns()
+  const parentEntries = []
+  let baseSweeps = 0
+  let hederaSweeps = 0
+
+  const canary = { key: 'canary', label: 'canary', test: true }
+  const insolventBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 300_000_000n, usd: 0.15, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -50_000_000n, usd: -0.025, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.025, netUsd: -0.025 },
+  }
+
+  await runReaper({
+    execute: true,
+    agents: [canary],
+    parentHedera: PARENT_HEDERA,
+    parentEvm: PARENT_EVM,
+    evmOf: () => CANARY_EVM,
+    booksOf: async () => insolventBooks,
+    readParentLedger: async () => [...parentEntries],
+    appendParent: async entry => (parentEntries.push(entry), entry),
+    ens,
+    sweepHedera: async () => {
+      hederaSweeps++
+      return { hederaSweep: '0.0.9990001@1796521000.000000001', tokenSweeps: [{ token: '0.0.456858', amount: '1000', tx: '0.0.9990001@1796521001.000000001' }] }
+    },
+    sweepBase: async () => {
+      baseSweeps++
+      return { baseSweep: '0xbase' }
+    },
+    log: () => {},
+  })
+
+  // One single atomic multicall containing revokeRoles + setText(agent-status, insolvent) + clearing both endpoints.
+  assert.equal(ens.multicalls.length, 1)
+  const fns = ens.multicalls[0].map(d => decodeFunctionData({ abi: resolverAbi, data: d }).functionName)
+  assert.deepEqual(fns, ['revokeRoles', 'setText', 'setText', 'setText'])
+  assert.equal(ens.state.roleBit, 0n)
+  assert.equal(ens.state.status, 'insolvent')
+  assert.equal(ens.state.endpoints['agent-endpoint[x402]'], '')
+  assert.equal(ens.state.endpoints['agent-endpoint[web]'], '')
+  assert.equal(hederaSweeps, 1)
+  assert.equal(baseSweeps, 0)
+
+  const shutdown = parentEntries.find(e => e.type === 'shutdown')
+  assert.ok(shutdown)
+  assert.equal(shutdown.agent, 'canary.institor.eth')
+  assert.deepEqual(shutdown.ens, ['0xens1'])
+  assert.equal(shutdown.hedera_sweep, '0.0.9990001@1796521000.000000001')
+  assert.equal(shutdown.token_sweeps.length, 1)
+  assert.equal(shutdown.base_sweep, null)
+})
+
+test('rerun after partial Base sweep failure preserves Hedera sweep tx and skips finished ENS and Hedera steps', async () => {
+  const ens = fakeEns()
+  const parentEntries = []
+  let hbarLeft = 200_000_000n
+  let hederaCalls = 0
+  let baseAttempt = 0
+
+  const agent = { key: 'agent-b', label: 'censor' }
+  const insolventBooks = {
+    scope: { hedera: ['0.0.10977857'], base: ['0x690932b5ec8c7a6078e3d106a1f90d3742b0b788'] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 300_000_000n, usd: 0.15, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -50_000_000n, usd: -0.025, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.025, netUsd: -0.025 },
+  }
+
+  const runOnce = () => runReaper({
+    execute: true,
+    agents: [agent],
+    parentHedera: PARENT_HEDERA,
+    parentEvm: PARENT_EVM,
+    evmOf: () => '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+    booksOf: async () => insolventBooks,
+    readParentLedger: async () => [...parentEntries],
+    appendParent: async entry => (parentEntries.push(entry), entry),
+    ens,
+    sweepHedera: async () => {
+      if (hbarLeft <= 1_000_000n) return {}
+      hederaCalls++
+      hbarLeft = 1_000_000n
+      return { hederaSweep: '0.0.10977857@1796522000.000000001' }
+    },
+    sweepBase: async () => {
+      baseAttempt++
+      if (baseAttempt === 1) throw new Error('facilitator timeout')
+      return { baseSweep: '0xbase_sweep_2' }
+    },
+    log: () => {},
+    error: () => {},
+  })
+
+  // First run: ENS + Hedera succeed, Base throws -> partial sweep saved, shutdown not yet finished.
+  const first = await runOnce()
+  assert.equal(first.errors.length, 1)
+  assert.equal(ens.multicalls.length, 1)
+  assert.equal(hederaCalls, 1)
+  assert.equal(parentEntries.some(e => e.type === 'shutdown'), false)
+
+  // Second run: ENS already done (0 calls), Hedera already drained (0 calls), Base succeeds -> final shutdown preserves prior ENS and Hedera tx IDs.
+  const second = await runOnce()
+  assert.equal(second.errors.length, 0)
+  assert.equal(ens.multicalls.length, 1)
+  assert.equal(hederaCalls, 1)
+  assert.equal(baseAttempt, 2)
+
+  const shutdown = parentEntries.find(e => e.type === 'shutdown')
+  assert.ok(shutdown)
+  assert.deepEqual(shutdown.ens, ['0xens1'])
+  assert.equal(shutdown.hedera_sweep, '0.0.10977857@1796522000.000000001')
+  assert.equal(shutdown.base_sweep, '0xbase_sweep_2')
+})

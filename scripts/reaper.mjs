@@ -1,41 +1,73 @@
 // Recomputes every agent's books from public data, applies the solvency rule, posts a verdict to the
-// parent's ledger, and shuts down any insolvent agent. Dry run by default; --execute acts.
+// parent's ledger, and shuts down any insolvent agent. Dry run by default; --execute (or --send) acts.
 //
-// Shutdown order (docs/SPEC.md): revoke the agent's ENS record permission, clear its endpoints and
-// mark it insolvent, sweep its balances to the parent, then post the final statement.
+// Shutdown order (docs/SPEC.md): one atomic ENS multicall (revoke agent-status role, mark insolvent,
+// clear endpoints), sweep Hedera HBAR + HTS tokens and Base USDC (when in scope) to the parent, then
+// post the final statement. Partial sweeps are recorded so retries resume without losing tx ids.
+import { pathToFileURL } from 'node:url'
 import { createPublicClient, createWalletClient, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
 import { sepolia } from 'viem/chains'
+import { normalize } from 'viem/ens'
 import { AccountBalanceQuery, Hbar, TransferTransaction } from '@hashgraph/sdk'
-import { SEPOLIA_RPC, account, fleet, fleetEvm } from '../src/config.mjs'
+import { SEPOLIA_RPC, account, activeTestAgents, fleet, fleetEvm } from '../src/config.mjs'
 import { accounts, client as hederaClient } from '../src/hedera.mjs'
 import { append, read } from '../src/ledger.mjs'
-import { booksOf } from '../src/books/fetch.mjs'
+import { booksOf as defaultBooksOf } from '../src/books/fetch.mjs'
 import { evaluate } from '../src/solvency.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 import { dnsName } from '../src/ens/profile.mjs'
 import { transferUsdc, usdcBalance } from '../src/base-transfer.mjs'
 
-const execute = process.argv.includes('--execute')
 const parentLedger = { key: fleet.parent.key, label: 'parent' }
 const ENDPOINT_KEYS = ['agent-endpoint[x402]', 'agent-endpoint[web]']
 const HEDERA_FEE_RESERVE = new Hbar(0.01)
-const sepoliaClient = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
 
-// Moves everything the agent still holds to the parent. Safe to repeat: it only moves what is there.
-async function sweep(agent) {
-  const name = `${agent.label}.${fleet.parent.name}`
-  const signer = account(agent.key)
-  const parent = account(fleet.parent.key)
+function defaultEns() {
+  const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
+  return {
+    getResolver: name => client.getEnsResolver({ name: normalize(name) }),
+    readRoles: (resolver, resource, addr) => client.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [resource, addr] }),
+    readText: (name, key) => client.getEnsText({ name: normalize(name), key }),
+    sendMulticall: async (resolver, calls) => {
+      const parent = account(fleet.parent.key)
+      const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }), account: parent })
+      const hash = await wallet.writeContract({ address: resolver, abi: resolverAbi, functionName: 'multicall', args: [calls] })
+      const receipt = await client.waitForTransactionReceipt({ hash })
+      if (receipt.status !== 'success') throw new Error(`multicall reverted: ${hash}`)
+      return hash
+    },
+  }
+}
+
+async function defaultSweepHedera(agent, log = console.log) {
   const record = {}
   const c = hederaClient(agent.key)
   try {
-    const { hbars } = await new AccountBalanceQuery().setAccountId(accounts[agent.key]).execute(c)
-    const sweep = hbars.toTinybars().subtract(HEDERA_FEE_RESERVE.toTinybars())
-    if (sweep.greaterThan(0)) {
+    const { hbars, tokens } = await new AccountBalanceQuery().setAccountId(accounts[agent.key]).execute(c)
+    const tokenSweeps = []
+    if (tokens) {
+      for (const [tokenId, balance] of tokens) {
+        if (!balance || !balance.greaterThan(0)) continue
+        try {
+          const tx = await new TransferTransaction()
+            .addTokenTransfer(tokenId, accounts[agent.key], balance.negate())
+            .addTokenTransfer(tokenId, accounts[fleet.parent.key], balance)
+            .execute(c)
+          await tx.getReceipt(c)
+          tokenSweeps.push({ token: tokenId.toString(), amount: balance.toString(), tx: tx.transactionId.toString() })
+        } catch (e) {
+          log(`  HTS sweep skipped for ${tokenId}: ${e.message}`)
+        }
+      }
+    }
+    if (tokenSweeps.length) record.tokenSweeps = tokenSweeps
+
+    const amount = hbars.toTinybars().subtract(HEDERA_FEE_RESERVE.toTinybars())
+    if (amount.greaterThan(0)) {
       const tx = await new TransferTransaction()
-        .addHbarTransfer(accounts[agent.key], Hbar.fromTinybars(sweep.negate()))
-        .addHbarTransfer(accounts[fleet.parent.key], Hbar.fromTinybars(sweep))
+        .addHbarTransfer(accounts[agent.key], Hbar.fromTinybars(amount.negate()))
+        .addHbarTransfer(accounts[fleet.parent.key], Hbar.fromTinybars(amount))
         .execute(c)
       await tx.getReceipt(c)
       record.hederaSweep = tx.transactionId.toString()
@@ -43,80 +75,159 @@ async function sweep(agent) {
   } finally {
     c.close()
   }
-
-  const usdcLeft = await usdcBalance(signer.address)
-  if (usdcLeft > 0n) record.baseSweep = await transferUsdc(signer, parent.address, usdcLeft, { port: 8789, memo: `Sweep of ${name} to the parent` })
   return record
 }
 
-async function shutdown(agent, verdict) {
+async function defaultSweepBase(agent) {
   const name = `${agent.label}.${fleet.parent.name}`
   const signer = account(agent.key)
   const parent = account(fleet.parent.key)
-  const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC), account: parent })
-  const resolver = await sepoliaClient.getEnsResolver({ name })
-  const statusResource = BigInt(keccak256(stringToHex('agent-status')))
-  const record = {}
+  const usdcLeft = await usdcBalance(signer.address)
+  if (usdcLeft > 0n) {
+    return { baseSweep: await transferUsdc(signer, parent.address, usdcLeft, { port: 8789, memo: `Sweep of ${name} to the parent` }) }
+  }
+  return {}
+}
 
-  const write = async (functionName, args) => {
-    const hash = await wallet.writeContract({ address: resolver, abi: resolverAbi, functionName, args })
-    const receipt = await sepoliaClient.waitForTransactionReceipt({ hash })
-    if (receipt.status !== 'success') throw new Error(`${functionName} reverted: ${hash}`)
-    return hash
+function priorProgress(parentEntries, name) {
+  const partials = parentEntries.filter(e => e.type === 'sweep' && e.partial && e.agent === name)
+  const ens = [...new Set(partials.flatMap(e => (Array.isArray(e.ens) ? e.ens : [])))]
+  const hederaSweep = partials.map(e => e.hedera_sweep).find(Boolean) ?? null
+  const tokenSweeps = partials.flatMap(e => (Array.isArray(e.token_sweeps) ? e.token_sweeps : []))
+  const baseSweep = partials.map(e => e.base_sweep).find(Boolean) ?? null
+  return { ens, hederaSweep, tokenSweeps, baseSweep }
+}
+
+async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf }) {
+  const name = `${agent.label}.${fleet.parent.name}`
+  const agentEvm = evmOf(agent)
+  const resolver = await ens.getResolver(name)
+  const statusResource = BigInt(keccak256(stringToHex('agent-status')))
+  const prior = priorProgress(parentEntries, name)
+
+  const [roleBits, curStatus, ...curEndpoints] = await Promise.all([
+    ens.readRoles(resolver, statusResource, agentEvm),
+    ens.readText(name, 'agent-status'),
+    ...ENDPOINT_KEYS.map(key => ens.readText(name, key)),
+  ])
+
+  const calls = []
+  if (BigInt(roleBits) & ROLE_SET_TEXT) calls.push(encodeFunctionData({ abi: resolverAbi, functionName: 'revokeRoles', args: [statusResource, ROLE_SET_TEXT, agentEvm] }))
+  if (curStatus !== 'insolvent') calls.push(encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), 'agent-status', 'insolvent'] }))
+  for (let i = 0; i < ENDPOINT_KEYS.length; i++) {
+    if (curEndpoints[i]) calls.push(encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), ENDPOINT_KEYS[i], ''] }))
   }
 
-  if ((await sepoliaClient.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, signer.address] })) & ROLE_SET_TEXT)
-    record.revoke = await write('revokeRoles', [statusResource, ROLE_SET_TEXT, signer.address])
-  record.records = await write('multicall', [[
-    encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), 'agent-status', 'insolvent'] }),
-    ...ENDPOINT_KEYS.map(key => encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dnsName(name), key, ''] })),
-  ]])
+  let ensTx = null
+  if (calls.length) ensTx = await ens.sendMulticall(resolver, calls)
 
-  Object.assign(record, await sweep(agent))
+  const hedera = await sweepHedera(agent)
+  const allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
+  const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? null
+  const tokenSweeps = [...prior.tokenSweeps, ...(hedera.tokenSweeps ?? [])]
 
-  return append(parentLedger, {
+  let base = {}
+  if (hasBase) {
+    try {
+      base = await sweepBase(agent)
+    } catch (e) {
+      // Persist completed ENS + Hedera sweep receipts before failing so the next retry never loses them.
+      if (ensTx || hedera.hederaSweep || hedera.tokenSweeps?.length) {
+        await appendParent({
+          type: 'sweep',
+          agent: name,
+          partial: true,
+          ens: allEns,
+          hedera_sweep: hederaSweep,
+          ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
+        })
+      }
+      throw e
+    }
+  }
+
+  const baseSweep = base.baseSweep ?? prior.baseSweep ?? null
+  return appendParent({
     type: 'shutdown',
     agent: name,
     net_usd: usd(verdict.netUsd),
     loss_limit_usd: usd(verdict.lossLimitUsd),
-    ens: [record.revoke, record.records].filter(Boolean),
-    hedera_sweep: record.hederaSweep ?? null,
-    base_sweep: record.baseSweep ?? null,
+    ens: allEns,
+    hedera_sweep: hederaSweep,
+    ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
+    base_sweep: baseSweep,
   })
 }
 
 // A shutdown is finished only once its statement is on the parent's ledger; until then each run resumes
 // it (every step checks state first). After that, runs only sweep anything that arrived late.
-const finished = new Set((await read('parent')).filter(e => e.type === 'shutdown').map(e => e.agent))
+export async function runReaper({
+  execute = false,
+  agents = [...fleet.agents, ...activeTestAgents()],
+  parentHedera = accounts[fleet.parent.key],
+  parentEvm = fleetEvm.parent,
+  evmOf = a => fleetEvm[a.key] ?? account(a.key).address,
+  booksOf = defaultBooksOf,
+  readParentLedger = () => read('parent'),
+  appendParent = entry => append(parentLedger, entry),
+  ens = defaultEns(),
+  sweepHedera = defaultSweepHedera,
+  sweepBase = defaultSweepBase,
+  log = console.log,
+  error = console.error,
+} = {}) {
+  const parentEntries = await readParentLedger()
+  const finished = new Set(parentEntries.filter(e => e.type === 'shutdown').map(e => e.agent))
+  const errors = []
 
-for (const agent of fleet.agents) {
-  const name = `${agent.label}.${fleet.parent.name}`
-  try {
-    const books = await booksOf(agent.label)
-    const verdict = evaluate(books, accounts[fleet.parent.key], fleetEvm.parent)
-    const status = await sepoliaClient.getEnsText({ name, key: 'agent-status' })
-    console.log(`${name}: ${verdict.status} (net ${usd(verdict.netUsd)}, limit ${usd(verdict.lossLimitUsd)}, headroom ${usd(verdict.headroomUsd)}); ENS status ${status}`)
-    if (!execute || verdict.status === 'unseeded') continue
+  for (const agent of agents) {
+    const name = `${agent.label}.${fleet.parent.name}`
+    try {
+      const books = await booksOf(agent.label)
+      const verdict = evaluate(books, parentHedera, parentEvm)
+      const status = await ens.readText(name, 'agent-status')
+      const hasBase = Boolean(books.scope?.base?.length)
+      log(`${name}: ${verdict.status} (net ${usd(verdict.netUsd)}, limit ${usd(verdict.lossLimitUsd)}, headroom ${usd(verdict.headroomUsd)}); ENS status ${status}`)
+      if (!execute || verdict.status === 'unseeded') continue
 
-    if (status !== 'insolvent')
-      await append(parentLedger, {
-        type: 'verdict',
-        agent: name,
-        status: verdict.status,
-        net_usd: usd(verdict.netUsd),
-        loss_limit_usd: usd(verdict.lossLimitUsd),
-        headroom_usd: usd(verdict.headroomUsd),
-      })
-    if (verdict.status !== 'insolvent' && status !== 'insolvent') continue
+      if (status !== 'insolvent')
+        await appendParent({
+          type: 'verdict',
+          agent: name,
+          status: verdict.status,
+          net_usd: usd(verdict.netUsd),
+          loss_limit_usd: usd(verdict.lossLimitUsd),
+          headroom_usd: usd(verdict.headroomUsd),
+        })
+      if (verdict.status !== 'insolvent' && status !== 'insolvent') continue
 
-    if (!finished.has(name)) console.log(`${name}: shut down`, await shutdown(agent, verdict))
-    else {
-      const late = await sweep(agent)
-      if (late.hederaSweep || late.baseSweep) console.log(`${name}: late sweep`, await append(parentLedger, { type: 'sweep', agent: name, hedera_sweep: late.hederaSweep ?? null, base_sweep: late.baseSweep ?? null }))
+      if (!finished.has(name)) {
+        const stmt = await shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf })
+        log(`${name}: shut down`, stmt)
+      } else {
+        const hedera = await sweepHedera(agent, log)
+        const base = hasBase ? await sweepBase(agent) : {}
+        if (hedera.hederaSweep || hedera.tokenSweeps?.length || base.baseSweep) {
+          log(`${name}: late sweep`, await appendParent({
+            type: 'sweep',
+            agent: name,
+            hedera_sweep: hedera.hederaSweep ?? null,
+            ...(hedera.tokenSweeps?.length && { token_sweeps: hedera.tokenSweeps }),
+            base_sweep: base.baseSweep ?? null,
+          }))
+        }
+      }
+    } catch (e) {
+      error(`${name}: ${e.message}`)
+      errors.push({ agent: name, error: e })
     }
-  } catch (e) {
-    console.error(`${name}: ${e.message}`)
-    process.exitCode = 1
   }
+  if (!execute) log('dry run; pass --execute to post verdicts and shut down insolvent agents')
+  return { errors }
 }
-if (!execute) console.log('dry run; pass --execute to post verdicts and shut down insolvent agents')
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const execute = process.argv.includes('--execute') || process.argv.includes('--send')
+  const { errors } = await runReaper({ execute })
+  if (errors.length) process.exitCode = 1
+}
