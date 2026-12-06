@@ -166,3 +166,34 @@ test('sale entries missing payer, asset or amount are flagged as malformed', () 
   assert.equal(totals.revenueUsd, 0)
   assert.equal(malformed.length, 3)
 })
+
+test('outbound Hedera payment matching a ledger cost entry is labelled with its vendor and sequence', () => {
+  const rhizoPay = {
+    consensus_timestamp: '1796520001.000000001',
+    name: 'CRYPTOTRANSFER',
+    result: 'SUCCESS',
+    transaction_id: '0.0.10571514-1796520000-000000001',
+    charged_tx_fee: 100000,
+    transfers: [
+      { account: '0.0.98', amount: 100000 },
+      { account: '0.0.10571514', amount: -100000 },
+      { account: CENSOR, amount: -6_316_833 },
+      { account: '0.0.10976418', amount: 6_316_833 },
+    ],
+    token_transfers: [],
+  }
+  const costEntry = {
+    type: 'cost',
+    what: 'inference',
+    chain: 'hedera:mainnet',
+    tx: '0.0.10571514@1796520000.000000001',
+    asset: '0.0.0',
+    amount: '6316833',
+    vendor: 'rhizo',
+    sequence: 8,
+  }
+  const { rows } = buildBooks({ ...base, txs: [rhizoPay], ledger: [costEntry] })
+  assert.deepEqual(rows.map(r => [r.kind, r.counterparty, r.asset, r.amount, r.note]), [
+    ['cost', '0.0.10976418', 'HBAR', -6_316_833n, 'inference from rhizo, ledger #8'],
+  ])
+})

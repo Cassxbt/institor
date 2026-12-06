@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { VERDICTS, compareCached, dishonestClaim } from '../src/browser/verify.mjs'
+import { buildBooks } from '../src/books/books.mjs'
+import { booksOf } from '../src/books/fetch.mjs'
 import { fleetEvm, hederaAccounts } from '../src/config.mjs'
 
 test('dishonestClaim inflates totals and flips solvency verdict, and compareCached catches both without network calls', async () => {
@@ -54,4 +56,67 @@ test('dishonestClaim inflates totals and flips solvency verdict, and compareCach
   assert.equal(seen.get('totals').verdict, VERDICTS.bad)
   assert.equal(seen.get('solvency').verdict, VERDICTS.bad)
   assert.match(seen.get('solvency').detail, /may-spawn/)
+})
+
+test('Hedera inference cost row from Rhizo matches identically between server booksOf and browser verifier', async () => {
+  const agent = hederaAccounts['agent-a']
+  const rhizo = '0.0.10976418'
+  const seedTx = {
+    consensus_timestamp: '100.000000001',
+    transaction_id: `${hederaAccounts.parent}-100-000000001`,
+    name: 'CRYPTOTRANSFER',
+    result: 'SUCCESS',
+    charged_tx_fee: 0,
+    transfers: [{ account: hederaAccounts.parent, amount: -1_500_000_000 }, { account: agent, amount: 1_500_000_000 }],
+    token_transfers: [],
+  }
+  const rhizoTx = {
+    consensus_timestamp: '200.000000001',
+    transaction_id: '0.0.10571514-200-000000001',
+    name: 'CRYPTOTRANSFER',
+    result: 'SUCCESS',
+    charged_tx_fee: 100000,
+    transfers: [
+      { account: '0.0.98', amount: 100000 },
+      { account: '0.0.10571514', amount: -100000 },
+      { account: agent, amount: -6_316_833 },
+      { account: rhizo, amount: 6_316_833 },
+    ],
+    token_transfers: [],
+  }
+  const ledger = [{ type: 'cost', what: 'inference', chain: 'hedera:mainnet', tx: '0.0.10571514@200.000000001', asset: '0.0.0', amount: '6316833', vendor: 'rhizo', sequence: 9 }]
+  const txs = [seedTx, rhizoTx]
+  const roots = new Set([hederaAccounts.parent, agent])
+
+  const server = await booksOf('scout', {
+    scopeOf: async () => ({ hedera: [agent], base: [] }),
+    transactionsOf: async () => txs,
+    readLedger: async () => ledger,
+    rateLookup: () => async () => 0.05,
+    usdcTransfers: async () => [],
+    roots,
+    evmRoots: new Set(),
+    lineage: { trace: async id => ({ related: false, path: [id], hubs: [] }) },
+  })
+  const browserBooks = buildBooks({ agent, txs, ledger, isRelated: a => roots.has(a), rateAt: () => 0.05 })
+  const browserRows = browserBooks.rows.map(r => ({ ...r, chain: 'hedera:mainnet' }))
+  const serverRow = server.rows.find(r => r.counterparty === rhizo)
+  const browserRow = browserRows.find(r => r.counterparty === rhizo)
+  assert.equal(serverRow.kind, 'cost')
+  assert.equal(serverRow.note, 'inference from rhizo, ledger #9')
+  assert.equal(browserRow.note, serverRow.note)
+  assert.equal(browserRow.amount, serverRow.amount)
+  assert.equal(browserRow.usd, serverRow.usd)
+
+  const seen = new Map()
+  const claim = {
+    scope: server.scope,
+    rows: server.rows.map(r => ({ ...r, amount: r.amount.toString() })),
+    totals: server.totals,
+    verdict: { status: 'solvent', netUsd: server.totals.netUsd, lossLimitUsd: 0.075, seedUsd: 0.75 },
+    at: new Date(300 * 1000).toISOString(),
+  }
+  await compareCached('scout', claim, { scope: server.scope, rows: browserRows, inScope: browserRows, totals: browserBooks.totals, unverifiable: new Set(), ensStatus: 'solvent' }, (id, s) => seen.set(id, s))
+  assert.equal(seen.get('hedera').verdict, VERDICTS.ok)
+  assert.equal(seen.get('totals').verdict, VERDICTS.ok)
 })

@@ -87,6 +87,7 @@ function namer(fleet) {
     [fleet.parent.hedera, 'institor.eth'],
     [fleet.parent.base.toLowerCase(), 'institor.eth'],
     ['0xe9030014f5dae217d0a152f02a043567b16c1abf', 'BlockRun'],
+    ['0.0.10976418', 'Rhizo'],
     ['0.0.10571514', 'Blocky402'],
   ])
   for (const a of fleet.agents) names.set(a.hedera, a.ens.name).set(a.base.toLowerCase(), a.ens.name)

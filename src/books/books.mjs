@@ -100,6 +100,7 @@ function allocate(mine, counterparties, residualParty, isRelated) {
 
 export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () => false, rateAt }) {
   const sales = new Map()
+  const costs = new Map()
   const malformed = []
   for (const e of ledger.filter(e => e.type === 'sale' && !String(e.chain ?? '').startsWith('eip155'))) {
     const hasFields = typeof e.payer === 'string' && e.payer && typeof e.asset === 'string' && e.asset && e.amount != null && String(e.amount) !== ''
@@ -114,6 +115,12 @@ export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () =>
     } catch {
       malformed.push(e)
     }
+  }
+  for (const e of ledger.filter(e => e.type === 'cost' && !String(e.chain ?? '').startsWith('eip155') && typeof e.tx === 'string')) {
+    try {
+      const key = normalizeTxId(e.tx)
+      if (!costs.has(key)) costs.set(key, e)
+    } catch {}
   }
   const rows = []
 
@@ -150,7 +157,11 @@ export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () =>
           const kind = isRelated(counterparty) ? 'intercompany' : matched ? (isUnverified(counterparty) ? 'unverified' : 'revenue') : 'unmatched'
           row(kind, counterparty, leg.asset, amount, leg.usd(amount), note)
         } else {
-          row(isRelated(counterparty) ? 'intercompany' : 'cost', counterparty, leg.asset, amount, leg.usd(amount), note)
+          const kind = isRelated(counterparty) ? 'intercompany' : 'cost'
+          const cost = kind === 'cost' ? costs.get(normalizeTxId(tx.transaction_id)) : undefined
+          const costMatches = cost && (!cost.asset || assetOfSale(cost) === leg.asset)
+          const rowNote = note ?? (costMatches && cost.what && cost.vendor ? `${cost.what} from ${cost.vendor}${cost.sequence != null ? `, ledger #${cost.sequence}` : ''}` : undefined)
+          row(kind, counterparty, leg.asset, amount, leg.usd(amount), rowNote)
         }
       }
     }
