@@ -64,7 +64,18 @@ function story() {
     bars.forEach((b, k) => b.classList.toggle('on', k === i))
   }
   if (matchMedia('(max-width: 960px)').matches) {
-    rows.forEach(r => r.classList.remove('pending'))
+    net.textContent = usd(-0.171)
+    net.classList.add('neg')
+    fill.style.width = `${clamp(0.171 / (LIMIT * 1.5)) * 100}%`
+    sim.style.setProperty('--danger', '1')
+    sim.classList.add('dead')
+    pill.className = 'pill insolvent'
+    pill.lastChild.textContent = 'insolvent'
+    pill.firstChild.className = 'pulse down'
+    rows.forEach((r, k) => {
+      r.classList.remove('pending')
+      r.classList.toggle('done', k >= 3)
+    })
     return
   }
   addEventListener('scroll', () => requestAnimationFrame(update), { passive: true })
@@ -82,14 +93,36 @@ function namer(fleet) {
   return id => names.get(String(id).toLowerCase()) ?? names.get(id) ?? short(id)
 }
 
+const CHAIN_NAMES = { 1: 'Ethereum', 295: 'Hedera', 8453: 'Base', 11155111: 'Sepolia' }
+const NATIVE_ASSET = { 1: 'ETH', 295: 'HBAR', 8453: 'ETH', 11155111: 'ETH' }
+const KNOWN_TOKENS = {
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': 'USDC',
+  '0x000000000000000000000000000000000006f89a': 'USDC',
+}
+
+function formatPaymentPreference(prefs) {
+  if (!Array.isArray(prefs) || !prefs.length) return 'no payment preference set'
+  return prefs
+    .map(p => {
+      if (p.chainId != null) {
+        const chain = CHAIN_NAMES[p.chainId] ?? `chain ${p.chainId}`
+        const asset = p.token ? (KNOWN_TOKENS[p.token.toLowerCase()] ?? short(p.token)) : (NATIVE_ASSET[p.chainId] ?? 'native')
+        return `${asset} on ${chain}`
+      }
+      return p.token ? short(p.token) : `${p.chainType ?? 'custom'}:${p.chainRef ?? ''}`
+    })
+    .join(', then ')
+}
+
 const amountOf = r => {
   const n = Number(r.amount)
-  return /USDC/.test(r.asset) ? `${(n / 1e6).toFixed(4)} USDC` : `${(n / 1e8).toFixed(4)} ℏ`
+  const isUsdc = r.asset === '0.0.456858' || /USDC/i.test(String(r.asset))
+  return isUsdc ? `${(n / 1e6).toFixed(4)} USDC` : `${(n / 1e8).toFixed(4)} ℏ`
 }
 
 const describe = e =>
   e.type === 'spec' ? [el('b', {}, 'Rules anchored'), ` sha256 ${e.sha256.slice(0, 10)}…`]
-  : e.type === 'verdict' ? [el('b', {}, e.agent.split('.')[0]), ` ${e.status}, net −$${Math.abs(Number(e.net_usd)).toFixed(4)}, headroom $${Number(e.headroom_usd).toFixed(4)}`]
+  : e.type === 'verdict' ? [el('b', {}, e.agent.split('.')[0]), ` ${e.status}, net ${usd(Number(e.net_usd))}, headroom ${usd(Number(e.headroom_usd))}`]
   : e.type === 'shutdown' ? [el('b', {}, e.agent.split('.')[0]), ' shut down: ENS revoked, funds swept']
   : e.type === 'sweep' ? [el('b', {}, e.agent.split('.')[0]), ' late funds swept']
   : e.type === 'note' ? ['Note: ', e.text]
@@ -102,7 +135,9 @@ function panel(fleet, books, parent) {
   document.getElementById('agents-rows').replaceChildren(
     ...fleet.agents.map(a => {
       const b = books[a.label]
-      const used = b ? clamp(Math.max(0, -b.verdict.netUsd) / b.verdict.lossLimitUsd) : 0
+      const limit = b?.verdict?.lossLimitUsd
+      const seeded = Boolean(b && Number.isFinite(limit) && limit > 0)
+      const used = seeded ? clamp(Math.max(0, -b.verdict.netUsd) / limit) : 0
       const ok = a.ens.status === 'solvent'
       return el(
         'tr',
@@ -110,7 +145,7 @@ function panel(fleet, books, parent) {
         el('td', {}, el('div', { class: 'agent-name' }, el('span', { class: 'sigil' }, a.label[0].toUpperCase()), el('div', {}, el('b', {}, cap(a.label)), el('small', {}, a.ens.name)))),
         el('td', {}, el('span', { class: `pill ${ok ? 'solvent' : 'insolvent'}` }, el('span', { class: `pulse ${ok ? '' : 'down'}` }), a.ens.status ?? 'unset')),
         el('td', { class: `num ${b && b.totals.netUsd < 0 ? 'neg' : ''}` }, b ? usd(b.totals.netUsd) : el('span', { class: 'skeleton' }, '0.0000')),
-        el('td', { class: 'hide-sm' }, el('div', { class: 'headroom' }, el('div', { class: 'track' }, el('div', { class: 'fill', 'data-w': `${used * 100}%` })), el('small', {}, b ? `${(used * 100).toFixed(1)}% of ${usd(b.verdict.lossLimitUsd, 3)}` : 'computing'))),
+        el('td', { class: 'hide-sm' }, el('div', { class: 'headroom' }, el('div', { class: 'track' }, el('div', { class: 'fill', 'data-w': `${used * 100}%` })), el('small', {}, !b ? 'computing' : seeded ? `${(used * 100).toFixed(1)}% of ${usd(limit, 3)}` : (b.verdict?.status ?? 'unseeded')))),
       )
     }),
   )
@@ -158,18 +193,28 @@ function market(m) {
   if (!m) return
   const set = (id, text, cls) => {
     const n = document.getElementById(id)
+    if (!n) return
     n.classList.remove('skeleton')
     n.textContent = text
     if (cls) n.className = cls
   }
-  set('m-pool', `$${m.pool.hbarUsd.toFixed(5)}`)
-  set('m-oracle', `$${m.oracle.hbarUsd.toFixed(5)}`)
-  set('m-div', `${m.divergenceBps.toFixed(1)} bps`)
-  set('m-verdict', m.verdict, m.verdict === 'agree' ? 'pos' : 'neg')
+  const poolPrice = m.pool?.hbarUsd
+  const oraclePrice = m.oracle?.hbarUsd
+  set('m-pool', Number.isFinite(poolPrice) ? `$${poolPrice.toFixed(5)}` : '—')
+  set('m-oracle', Number.isFinite(oraclePrice) ? `$${oraclePrice.toFixed(5)}` : '—')
+  set('m-age', m.oracle?.updatedAt ? ago(m.oracle.updatedAt) : '—')
+  set('m-verdict', 'Scout sells the verdict · 0.2 ℏ')
 }
 
 function card(agent, b) {
   const t = b?.totals
+  const seeded = Boolean(b && Number.isFinite(b.verdict?.seedUsd) && Number.isFinite(b.verdict?.lossLimitUsd))
+  const verifiedCount = Object.values(agent.ens.accounts ?? {}).flat().filter(a => a.verified).length
+  const pref = formatPaymentPreference(agent.ens.paymentPreference)
+  const baseEndpoint = agent.ens.endpoints?.x402 || agent.service.route.replace(/^GET\s+/i, '')
+  const endpointText = !agent.ens.endpoints?.x402 && agent.ens.status !== 'solvent'
+    ? 'endpoint cleared on ENS'
+    : `GET ${baseEndpoint}${agent.service.id === 'censor.check' && !baseEndpoint.includes('?') ? '?account=0.0.<id>' : ''}`
   const node = el(
     'article',
     { class: 'card reveal' },
@@ -188,10 +233,10 @@ function card(agent, b) {
       el('dt', {}, 'Account'), el('dd', {}, ext(hashscan.account(agent.hedera), agent.hedera)),
       el('dt', {}, 'Ledger'), el('dd', {}, ext(hashscan.topic(agent.ledger), `HCS ${agent.ledger}`)),
       el('dt', {}, 'Wallet'), el('dd', {}, ext(basescan.address(agent.base), `Base ${short(agent.base)}`)),
-      el('dt', {}, 'Seed'), el('dd', {}, b ? `${usd(b.verdict.seedUsd, 2)} · loss limit ${usd(b.verdict.lossLimitUsd, 3)}` : '…'),
-      el('dt', {}, 'ENS'), el('dd', {}, `paid in HBAR (ENSIP-31) · ${Object.values(agent.ens.accounts ?? {}).flat().filter(a => a.verified).length} owned accounts signed (ENSIP-28)`),
+      el('dt', {}, 'Seed'), el('dd', {}, !b ? '…' : seeded ? `${usd(b.verdict.seedUsd, 2)} · loss limit ${usd(b.verdict.lossLimitUsd, 3)}` : (b.verdict?.status ?? 'unseeded')),
+      el('dt', {}, 'ENS'), el('dd', {}, `${pref} (ENSIP-31) · ${verifiedCount} owned accounts signed (ENSIP-28)`),
     ),
-    el('div', { class: 'endpoint' }, el('code', {}, `GET ${agent.ens.endpoints?.x402 ?? agent.service.route}`), el('span', { class: 'price' }, `${agent.service.priceHbar} ℏ`)),
+    el('div', { class: 'endpoint' }, el('code', {}, endpointText), el('span', { class: 'price' }, `${agent.service.priceHbar} ℏ`)),
   )
   return node
 }
@@ -242,7 +287,7 @@ function timeline(parent) {
   const link = document.getElementById('ledger-link')
   link.href = hashscan.topic(parent.ledger)
   document.getElementById('timeline').replaceChildren(
-    ...[...parent.entries].reverse().map((e, k) =>
+    ...[...parent.entries].filter(e => e.type !== 'note').reverse().map((e, k) =>
       el('li', { class: `t-${e.type} reveal`, style: `--i:${Math.min(k, 6)}` }, el('div', { class: 'meta' }, `#${e.sequence} · ${e.at ? when(e.at) : ''}`), e.at ? el('a', { class: 'body', href: hashscan.tx(e.at), target: '_blank', rel: 'noopener' }, ...describe(e)) : el('div', { class: 'body' }, ...describe(e))),
     ),
   )
@@ -263,27 +308,33 @@ tilt()
 story()
 reaperClock()
 
-const [fleet, mkt, parent] = await Promise.all([api('/api/fleet'), api('/api/market').catch(() => null), api('/api/parent').catch(() => null)])
-const name = namer(fleet)
-market(mkt)
-panel(fleet, {}, parent)
-if (parent) timeline(parent)
+try {
+  const [fleet, mkt, parent] = await Promise.all([api('/api/fleet'), api('/api/market').catch(() => null), api('/api/parent').catch(() => null)])
+  const name = namer(fleet)
+  market(mkt)
+  panel(fleet, {}, parent)
+  if (parent) timeline(parent)
 
-const books = Object.fromEntries(await Promise.all(fleet.agents.map(async a => [a.label, await api(`/api/books/${a.label}`).catch(() => null)])))
-panel(fleet, books, parent)
-summary(books)
-document.getElementById('cards').replaceChildren(...fleet.agents.map(a => card(a, books[a.label])))
-spotlight('.card')
-hashrain(books, parent)
+  const books = Object.fromEntries(await Promise.all(fleet.agents.map(async a => [a.label, await api(`/api/books/${a.label}`).catch(() => null)])))
+  panel(fleet, books, parent)
+  summary(books)
+  document.getElementById('cards').replaceChildren(...fleet.agents.map(a => card(a, books[a.label])))
+  spotlight('.card')
+  hashrain(books, parent)
 
-const tabs = document.getElementById('tabs')
-const select = label => {
-  for (const t of tabs.children) t.setAttribute('aria-selected', String(t.dataset.label === label))
-  if (books[label]) book(books[label], name)
+  const tabs = document.getElementById('tabs')
+  const select = label => {
+    for (const t of tabs.children) t.setAttribute('aria-selected', String(t.dataset.label === label))
+    if (books[label]) book(books[label], name)
+  }
+  tabs.replaceChildren(...fleet.agents.map(a => el('button', { role: 'tab', 'data-label': a.label }, cap(a.label))))
+  tabs.addEventListener('click', e => e.target.dataset.label && select(e.target.dataset.label))
+  select(fleet.agents[0].label)
+
+  reveal()
+  countCards()
+} catch (e) {
+  document.getElementById('hero-pulse')?.classList.add('down')
+  document.getElementById('panel-time').textContent = 'load failed'
+  document.getElementById('agents-rows').replaceChildren(el('tr', {}, el('td', { colspan: 4, class: 'neg' }, `Could not load live fleet data: ${e.message}`)))
 }
-tabs.replaceChildren(...fleet.agents.map(a => el('button', { role: 'tab', 'data-label': a.label }, cap(a.label))))
-tabs.addEventListener('click', e => e.target.dataset.label && select(e.target.dataset.label))
-select(fleet.agents[0].label)
-
-reveal()
-countCards()
