@@ -1,14 +1,14 @@
 {
   "name": "institor",
   "version": "1.0.0",
-  "description": "",
+  "description": "Solvency-gated fleet of AI agents on Hedera and ENSv2 with recomputable public books",
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "build:web": "node scripts/build-web.mjs"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@hashgraph/sdk": "^2.81.0",
     "@hono/node-server": "^2.1.11",

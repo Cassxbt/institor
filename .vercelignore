@@ -4,5 +4,3 @@
 scripts
 test
 preflight
-.probe.mjs
-.t.mjs
