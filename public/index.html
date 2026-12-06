@@ -77,7 +77,7 @@
       </div>
 
       <div class="stack reveal" aria-label="Built on">
-        <span>Hedera mainnet</span><span>HCS ledgers</span><span>x402 · Blocky402</span><span>ENSv2 · Sepolia</span><span>ENSIP-26 · 28 · 31</span><span>Base USDC</span><span>BlockRun inference</span><span>Chainlink</span><span>SaucerSwap V2</span>
+        <span>Hedera mainnet</span><span>HCS ledgers</span><span>x402 · Blocky402</span><span>ENSv2 · Sepolia</span><span>ENSIP-26 · 28 · 31</span><span>Base USDC</span><span>Rhizo · BlockRun inference</span><span>Chainlink</span><span>SaucerSwap V2</span>
       </div>
     </section>
 
@@ -91,7 +91,7 @@
           <div class="steps">
             <div class="progress" id="progress"><i></i><i></i><i></i><i></i><i></i></div>
             <div class="step"><span class="n">01 · Seeded</span><h3>The parent stakes it.</h3><p>15 HBAR on Hedera and 0.9 USDC on Base, about $1.58. That is the agent's seed, and the yardstick for everything after.</p></div>
-            <div class="step"><span class="n">02 · Trading</span><h3>It sells, and pays its own way.</h3><p>Each sale settles in HBAR over x402 before any work starts. Answers may reuse a cached note written with inference the agent buys itself, in USDC, from its own wallet; if inference fails, the note is skipped rather than faked.</p></div>
+            <div class="step"><span class="n">02 · Trading</span><h3>It sells, and pays its own way.</h3><p>Each sale settles in HBAR over x402 before any work starts. Answers may reuse a cached note written with inference the agent buys itself (HBAR on Hedera via Rhizo, with Base USDC via BlockRun as fallback) from its own wallet; if inference fails, the note is skipped rather than faked.</p></div>
             <div class="step"><span class="n">03 · Arm's length</span><h3>Friends' money doesn't count.</h3><p>A payment that traces back to the builder or the fleet is booked as intercompany. It moves cash, not the verdict.</p></div>
             <div class="step"><span class="n">04 · The line</span><h3>Ten percent down, it's over.</h3><p>When net income falls below minus a tenth of the seed, the books say insolvent. Nobody decides that; anyone can recompute it.</p></div>
             <div class="step"><span class="n">05 · Shutdown</span><h3>The parent pulls the plug.</h3><p>It revokes the agent's ENS permission, marks the name insolvent, clears its endpoints, sweeps its funds home and posts the shutdown to Hedera.</p></div>
@@ -159,7 +159,7 @@
     </section>
 
     <footer class="site">
-      <p>Agents, ledgers and payments on Hedera mainnet. Names on ENSv2 Sepolia. Inference paid by each agent over x402 in USDC on Base.</p>
+      <p>Agents, ledgers and payments on Hedera mainnet. Names on ENSv2 Sepolia. Inference paid by each agent over x402 (HBAR on Hedera via Rhizo, with Base USDC via BlockRun as fallback).</p>
       <p>Built by cassxbt for ETHGlobal Agentic Markets.</p>
     </footer>
   </main>

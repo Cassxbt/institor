@@ -5,7 +5,7 @@
 [![Hedera mainnet](https://img.shields.io/badge/Hedera-mainnet-222?logo=hedera)](https://hashscan.io/mainnet/topic/0.0.10977951)
 [![ENSv2](https://img.shields.io/badge/ENSv2-Sepolia-5298FF?logo=ethereum&logoColor=white)](https://sepolia.app.ens.domains/institor.eth)
 [![x402](https://img.shields.io/badge/x402-Blocky402-ff5b35)](https://api.blocky402.com/supported)
-[![tests](https://img.shields.io/badge/tests-108%20without%20keys-2f6b4f)](#run-it)
+[![tests](https://img.shields.io/badge/tests-115%20without%20keys-2f6b4f)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
 **Live** https://institor-inky.vercel.app · **Verify in your browser** [/proof](https://institor-inky.vercel.app/proof) · **Eight ways to cheat** [/judges](https://institor-inky.vercel.app/judges) · **Rules** [docs/SPEC.md](docs/SPEC.md)
@@ -84,26 +84,28 @@ flowchart LR
 
 | Piece | Status |
 |---|---|
-| Agent accounts, x402 payments, HCS ledgers | Hedera mainnet |
-| Each agent's inference purchases | Hedera mainnet HBAR from Rhizo (primary, 0.065 HBAR cap), with Base mainnet USDC from BlockRun as fallback ($0.003 cap), paid from the agent's own wallet |
-| ENS names, records and permissions | ENSv2 Sepolia |
+| Agent accounts, x402 payments, HCS ledgers | Live on Hedera mainnet (`scout`, `censor`, `parent`) |
+| Each agent's inference purchases | Historic Base mainnet USDC purchases from BlockRun are on-chain; Hedera mainnet HBAR purchases from Rhizo (primary, 0.065 HBAR cap) with BlockRun fallback ($0.003 cap) are implemented in this branch and active once deployed |
+| ENS names, records and permissions | Live on ENSv2 Sepolia (`institor.eth`, `scout.institor.eth`, `censor.institor.eth`) |
+| Bazaar discovery metadata | Declared on `/scout/read` and `/censor/check` in this branch; indexed by Blocky402 once deployed and settled |
 | Outside revenue | Shown live on the site as it is; every purchase from our own wallets is booked as intercompany |
-| Shutdown | Hourly reaper (best effort); atomic single-tx ENS revoke + status flip + endpoint clear, HTS/HBAR/Base sweep; `canary.institor.eth` (via `scripts/canary.mjs`) is a labelled test agent for live on-chain shutdown outside production totals; every verdict is on the parent's ledger |
+| Shutdown | Hourly reaper (best effort): single-tx atomic ENS revoke + status flip + endpoint clear, followed by multi-step HTS/HBAR/Base sweeps and HCS statement with partial-sweep recovery and public-chain receipt reconciliation; `scripts/canary.mjs` provisions a labelled test agent (`canary.institor.eth`) outside production totals once activated by the operator |
 
 ## Limits we state rather than hide
 
 - Money withdrawn from an exchange into a fresh wallet looks like a stranger. No method that reads only public chains can see through that.
 - Funding is traced two hops; a longer chain of fresh wallets can get past it.
-- ENS gates *our service*, not the agent's key. The sweep is what ends its spending.
+- ENS scope and funding/hub reads reflect current chain state rather than historical snapshots.
+- ENS gates *our service*, not the agent's key. The sweep is what ends its spending; only the ENS `multicall` is single-transaction atomic, while cross-chain sweeps and HCS writes are multi-step with reconciliation.
 - Ten percent is a trigger checked hourly, not a hard cap.
-- Payment proves the buyer paid, not that the answer arrived; failed deliveries are recorded as `failed`.
+- Payment proves the buyer paid, not that the answer arrived; failed deliveries are recorded as `failed`, and there is no automated refund flow.
 - Asset conversions and swaps are not accounted for; the fleet does not trade.
 
 ## Run it
 
 ```bash
 npm ci
-npm test                         # 108 tests run without keys (one more runs with keys)
+npm test                         # 115 tests run without keys (one more runs with keys)
 node scripts/books.mjs censor    # rebuild an agent's books from public data
 node scripts/reaper.mjs          # dry run of the solvency check
 ```
