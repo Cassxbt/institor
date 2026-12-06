@@ -136,6 +136,7 @@ export function createApp({
   writeLedger = append,
   ledgerTimeoutMs = LEDGER_TIMEOUT_MS,
   runService = (s, c, agent) => s.run(c, agent),
+  readMarket = () => scoutRead(),
 } = {}) {
   const statusCache = ttlCache(MINUTE, 10)
   // Await the ledger write up to ledgerTimeoutMs so a receipt is not dropped by waitUntil, without
@@ -211,9 +212,18 @@ export function createApp({
 
   app.get('/api/parent', async c => json(c, await publicCache('parent', async () => ({ ledger: ledgerOf('parent'), entries: await readLedger('parent'), at: new Date().toISOString() }))))
 
-  // A delayed preview: Scout sells the fresh reading, so the free one is at least 15 minutes old.
+  // Free preview exposes raw prices only; Scout sells the verdict, divergence, note and pinned context.
   const preview = ttlCache(15 * MINUTE, 1)
-  app.get('/api/market', async c => json(c, { ...(await preview('market', () => scoutRead())), preview: 'up to 15 minutes old; the paid read is fresh' }))
+  app.get('/api/market', async c => {
+    const m = await preview('market', () => readMarket())
+    return json(c, {
+      pool: { hbarUsd: m.pool?.hbarUsd },
+      oracle: { hbarUsd: m.oracle?.hbarUsd, updatedAt: m.oracle?.updatedAt },
+      block: m.block,
+      at: m.at,
+      preview: 'raw prices only; Scout sells the verdict, the note and the pinned context',
+    })
+  })
 
   app.get('/', c => c.body(HOME, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' }))
   app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))

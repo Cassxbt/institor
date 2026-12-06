@@ -109,3 +109,33 @@ test('public API JSON responses send CDN s-maxage and stale-while-revalidate hea
   assert.equal(res.status, 200)
   assert.equal(res.headers.get('cache-control'), 'public, s-maxage=60, stale-while-revalidate=300')
 })
+
+test('free market preview returns only raw prices, block and timestamp without verdict or divergence', async () => {
+  const app = createApp({
+    readStatus: async () => 'solvent',
+    facilitator: stubFacilitator(),
+    readMarket: async () => ({
+      at: '2026-12-06T00:00:00.000Z',
+      block: '123456',
+      pool: { id: '0.0.3964804', sqrtPriceX96: '1', tick: 0, hbarUsd: 0.05 },
+      oracle: { name: 'Chainlink', roundId: '9', hbarUsd: 0.0499, updatedAt: 1796515000 },
+      verdict: 'agree',
+      divergenceBps: 20,
+      ageSeconds: 100,
+      note: { text: 'paid note' },
+    }),
+  })
+  const res = await app.fetch(new Request('http://localhost/api/market'))
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.deepEqual(body, {
+    pool: { hbarUsd: 0.05 },
+    oracle: { hbarUsd: 0.0499, updatedAt: 1796515000 },
+    block: '123456',
+    at: '2026-12-06T00:00:00.000Z',
+    preview: 'raw prices only; Scout sells the verdict, the note and the pinned context',
+  })
+  assert.equal('verdict' in body, false)
+  assert.equal('divergenceBps' in body, false)
+  assert.equal('note' in body, false)
+})
