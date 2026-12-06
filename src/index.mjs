@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { waitUntil } from '@vercel/functions'
@@ -8,13 +9,16 @@ import { normalize } from 'viem/ens'
 import { paymentMiddleware, x402ResourceServer } from '@x402/hono'
 import { HTTPFacilitatorClient } from '@x402/core/server'
 import { ExactHederaScheme } from '@x402/hedera/exact/server'
-import { SEPOLIA_RPC, fleet } from './config.mjs'
+import { SEPOLIA_RPC, fleet, fleetEvm } from './config.mjs'
 import { accounts, mirrorOrNull as get } from './hedera.mjs'
-import { append } from './ledger.mjs'
+import { append, ledgerOf, read as readLedger } from './ledger.mjs'
 import { ask } from './inference.mjs'
 import { createLineage } from './books/lineage.mjs'
 import { check } from './products/censor.mjs'
 import { read as scoutRead } from './products/scout.mjs'
+import { booksOf } from './books/fetch.mjs'
+import { evaluate } from './solvency.mjs'
+import { readAgent } from './ens/read.mjs'
 
 const FACILITATOR = 'https://api.blocky402.com'
 const NETWORK = 'hedera:mainnet'
@@ -140,17 +144,44 @@ const routes = Object.fromEntries(
 const app = new Hono()
 app.use('*', cors({ origin: '*', exposeHeaders: ['payment-required', 'payment-response'] }))
 
-app.get('/', c =>
+// Public, read-only data for the site. Nothing here is paid for or signed; everything is cached.
+const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=60' })
+const publicCache = ttlCache(5 * MINUTE, 20)
+const labels = new Set(fleet.agents.map(a => a.label))
+
+app.get('/api/fleet', async c =>
+  json(c, await publicCache('fleet', async () => ({
+    parent: { name: fleet.parent.name, hedera: accounts[fleet.parent.key], ledger: ledgerOf('parent'), base: fleetEvm.parent },
+    agents: await Promise.all(
+      fleet.agents.map(async a => {
+        const [path, s] = Object.entries(services).find(([, s]) => s.agent === a.key)
+        return { label: a.label, hedera: accounts[a.key], ledger: ledgerOf(a.label), base: fleetEvm[a.key], service: { id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, description: s.description }, ens: await readAgent(ens, ensName(a)) }
+      }),
+    ),
+    at: new Date().toISOString(),
+  }))),
+)
+
+app.get('/api/books/:label', async c => {
+  const label = c.req.param('label')
+  if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
+  return json(c, await publicCache(`books:${label}`, async () => {
+    const books = await booksOf(label)
+    return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], books.scope.hedera[0], fleetEvm.parent), at: new Date().toISOString() }
+  }))
+})
+
+app.get('/api/parent', async c => json(c, await publicCache('parent', async () => ({ ledger: ledgerOf('parent'), entries: await readLedger('parent'), at: new Date().toISOString() }))))
+
+app.get('/api/market', async c => json(c, await publicCache('market', () => scoutRead())))
+
+const SPEC = readFileSync(new URL('../docs/SPEC.md', import.meta.url))
+app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
+
+app.get('/api', c =>
   c.json({
     fleet: fleet.parent.name,
-    services: Object.entries(services).map(([path, s]) => ({
-      id: s.id,
-      route: `GET ${path}`,
-      priceHbar: Number(s.tinybars) / 1e8,
-      payTo: accounts[s.agent],
-      ens: ensName(agentOf(s)),
-      description: s.description,
-    })),
+    services: Object.entries(services).map(([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: accounts[s.agent], ens: ensName(agentOf(s)), description: s.description })),
   }),
 )
 
