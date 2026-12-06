@@ -71,7 +71,11 @@ async function note(agent, prompt) {
   } catch (e) {
     if (e?.settled && e?.cost) waitUntil(record(agent, e.cost))
     console.error('inference skipped', e.message)
-    return { text: null, skipped: 'inference unavailable or out of float' }
+    const skipped =
+      e?.outcome === 'settled' ? 'inference settled but returned an unusable answer'
+      : e?.outcome === 'uncertain' ? 'inference payment outcome uncertain; fallback skipped'
+      : 'inference unavailable or out of float'
+    return { text: null, skipped }
   } finally {
     clearTimeout(timer)
   }

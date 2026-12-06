@@ -28,82 +28,158 @@ function parseJson(raw) {
   }
 }
 
+function extractUsableText(raw) {
+  const body = parseJson(raw)
+  const content = body?.choices?.[0]?.message?.content
+  return typeof content === 'string' && content.trim().length > 0 ? content : null
+}
+
 const requestSignal = (timeoutMs, signal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs))
+
+function settledError(agent, message, cost) {
+  const err = new Error(message)
+  err.outcome = 'settled'
+  err.settled = true
+  err.cost = cost
+  err.record = () => append(agent, cost)
+  return err
+}
+
+function uncertainError(message, pendingCost) {
+  const err = new Error(message)
+  err.outcome = 'uncertain'
+  err.dispatched = true
+  err.pendingCost = pendingCost
+  return err
+}
+
+function unpaidError(message, cause) {
+  const err = new Error(message, cause ? { cause } : undefined)
+  err.outcome = 'unpaid'
+  err.dispatched = false
+  return err
+}
+
+async function paidChat({ agent, vendor, chain, asset, endpoint, model, prompt, maxTokens, timeoutMs, signal, fetchImpl, client }) {
+  let quoted = null
+  let dispatched = false
+  const reqSignal = requestSignal(timeoutMs, signal)
+  client.onAfterPaymentCreation(({ selectedRequirements, paymentPayload }) => {
+    quoted = paymentPayload?.accepted ?? selectedRequirements
+  })
+  // Track the exact moment a signed payment leaves the process and re-attach reqSignal on every hop
+  // (probe and paid retry) because Request.clone() inside @x402/fetch does not reliably forward aborts.
+  const trackedFetch = (input, init) => {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+    if (headers.has('payment-signature') || headers.has('x-payment')) dispatched = true
+    return fetchImpl(input, { ...init, signal: reqSignal })
+  }
+
+  let res
+  try {
+    res = await wrapFetchWithPayment(trackedFetch, client)(endpoint, {
+      method: 'POST',
+      signal: reqSignal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }),
+    })
+  } catch (e) {
+    if (dispatched) {
+      throw uncertainError(`${vendor} inference failed after payment dispatch: ${e.message}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
+    }
+    throw unpaidError(`${vendor} inference failed before payment dispatch: ${e.message}`, e)
+  }
+
+  // Decode settlement evidence before reading the body so a broken stream can never erase a confirmed charge.
+  const header = res.headers.get('payment-response')
+  let settlement = null
+  if (header) {
+    try {
+      settlement = decodePaymentResponseHeader(header)
+    } catch {}
+  }
+  const cost = settlement?.success && settlement.transaction && quoted
+    ? { type: 'cost', what: 'inference', chain, tx: settlement.transaction, asset, amount: quoted.amount, vendor }
+    : null
+
+  let raw
+  try {
+    raw = await res.text()
+  } catch (bodyErr) {
+    if (cost) throw settledError(agent, `${vendor} inference body failed after settlement: ${bodyErr.message}`, cost)
+    if (dispatched && settlement?.success !== false) {
+      throw uncertainError(`${vendor} inference body failed with unknown settlement: ${bodyErr.message}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
+    }
+    throw unpaidError(`${vendor} inference body failed: ${bodyErr.message}`, bodyErr)
+  }
+
+  if (!res.ok || !cost) {
+    const msg = `${vendor} inference failed: ${res.status} ${raw.slice(0, 200)}`
+    if (cost) throw settledError(agent, msg, cost)
+    if (dispatched && settlement?.success !== false) {
+      throw uncertainError(msg, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
+    }
+    throw unpaidError(msg)
+  }
+
+  const text = extractUsableText(raw)
+  if (!text) throw settledError(agent, `${vendor} inference returned malformed or empty completion`, cost)
+  return { text, cost, record: () => append(agent, cost) }
+}
 
 export async function askRhizo(agent, prompt, { maxTokens = 160, cap = RHIZO_MAX_TINYBARS, timeoutMs = 12_000, signal, fetch: fetchImpl = fetch, hederaScheme, hederaAccount } = {}) {
   const accountId = hederaAccount ?? accounts[agent.key]
   const scheme = hederaScheme
     ? hederaScheme(agent)
     : (() => {
-        if (!accountId) throw new Error(`${agent.key} has no Hedera account id`)
+        if (!accountId) throw unpaidError(`${agent.key} has no Hedera account id`)
         const { privateKey } = keyOf(agent.key)
         const signer = createClientHederaSigner(accountId, PrivateKey.fromStringECDSA(privateKey.slice(2)), { network: 'hedera:mainnet' })
         return new ExactHederaScheme(signer)
       })()
 
-  let quoted
   const client = new x402Client()
     .register('hedera:mainnet', scheme)
     .setSpendControls({ allowedAssets: [{ network: 'hedera:mainnet', asset: '0.0.0', maxAmountPerPayment: cap.toString() }] })
     .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0' && BigInt(a.amount) <= cap))
-    .onAfterPaymentCreation(({ selectedRequirements, paymentPayload }) => {
-      quoted = paymentPayload?.accepted ?? selectedRequirements
-    })
 
-  const res = await wrapFetchWithPayment(fetchImpl, client)(RHIZO_ENDPOINT, {
-    method: 'POST',
-    signal: requestSignal(timeoutMs, signal),
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: RHIZO_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }),
+  return paidChat({
+    agent,
+    vendor: 'rhizo',
+    chain: 'hedera:mainnet',
+    asset: '0.0.0',
+    endpoint: RHIZO_ENDPOINT,
+    model: RHIZO_MODEL,
+    prompt,
+    maxTokens,
+    timeoutMs,
+    signal,
+    fetchImpl,
+    client,
   })
-  const header = res.headers.get('payment-response')
-  const settlement = header ? decodePaymentResponseHeader(header) : null
-  const raw = await res.text()
-  const body = parseJson(raw)
-  const cost = settlement?.success && quoted ? { type: 'cost', what: 'inference', chain: 'hedera:mainnet', tx: settlement.transaction, asset: '0.0.0', amount: quoted.amount, vendor: 'rhizo' } : null
-  if (!res.ok || !cost) {
-    const err = new Error(`rhizo inference failed: ${res.status} ${raw.slice(0, 200)}`)
-    if (cost) {
-      err.settled = true
-      err.cost = cost
-      err.record = () => append(agent, cost)
-    }
-    throw err
-  }
-  return { text: body?.choices?.[0]?.message?.content ?? '', cost, record: () => append(agent, cost) }
 }
 
 export async function askBlockRun(agent, prompt, { maxTokens = 160, cap = BLOCKRUN_MAX_ATOMIC, timeoutMs = 12_000, signal, fetch: fetchImpl = fetch, evmScheme } = {}) {
   const scheme = evmScheme ? evmScheme(agent) : new ExactEvmScheme(account(agent.key))
-  let quoted
   const client = new x402Client()
     .register('eip155:8453', scheme)
     .setSpendControls({ allowedAssets: [{ network: 'eip155:8453', asset: usdc.base, maxAmountPerPayment: cap.toString() }] })
     .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'eip155:8453' && a.asset.toLowerCase() === usdc.base.toLowerCase() && BigInt(a.amount) <= cap))
-    .onAfterPaymentCreation(({ selectedRequirements, paymentPayload }) => {
-      quoted = paymentPayload?.accepted ?? selectedRequirements
-    })
-  const res = await wrapFetchWithPayment(fetchImpl, client)(BLOCKRUN_ENDPOINT, {
-    method: 'POST',
-    signal: requestSignal(timeoutMs, signal),
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: BLOCKRUN_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }),
+
+  return paidChat({
+    agent,
+    vendor: 'blockrun.ai',
+    chain: 'eip155:8453',
+    asset: 'usdc',
+    endpoint: BLOCKRUN_ENDPOINT,
+    model: BLOCKRUN_MODEL,
+    prompt,
+    maxTokens,
+    timeoutMs,
+    signal,
+    fetchImpl,
+    client,
   })
-  const header = res.headers.get('payment-response')
-  const settlement = header ? decodePaymentResponseHeader(header) : null
-  const raw = await res.text()
-  const body = parseJson(raw)
-  const cost = settlement?.success && quoted ? { type: 'cost', what: 'inference', chain: 'eip155:8453', tx: settlement.transaction, asset: 'usdc', amount: quoted.amount, vendor: 'blockrun.ai' } : null
-  if (!res.ok || !cost) {
-    const err = new Error(`blockrun inference failed: ${res.status} ${raw.slice(0, 200)}`)
-    if (cost) {
-      err.settled = true
-      err.cost = cost
-      err.record = () => append(agent, cost)
-    }
-    throw err
-  }
-  return { text: body?.choices?.[0]?.message?.content ?? '', cost, record: () => append(agent, cost) }
 }
 
 // Keep Rhizo tinybar caps and BlockRun USDC caps separate so a tinybar cap can never widen a USDC cap.
@@ -111,13 +187,13 @@ export async function ask(agent, prompt, { rhizoCap = RHIZO_MAX_TINYBARS, blockr
   try {
     return await askRhizo(agent, prompt, { ...rest, cap: rhizoCap })
   } catch (rhizoErr) {
-    // Never fall back after an upfront settlement (avoids double-spend) or caller abort.
-    if (rhizoErr?.settled || rest.signal?.aborted) throw rhizoErr
+    // Only fall back when Rhizo is established as unpaid and the caller has not cancelled.
+    if (rhizoErr?.outcome !== 'unpaid' || rest.signal?.aborted) throw rhizoErr
     try {
       return await askBlockRun(agent, prompt, { ...rest, cap: blockrunCap })
     } catch (blockrunErr) {
-      if (blockrunErr?.settled) throw blockrunErr
-      throw new Error(`inference failed (rhizo: ${rhizoErr.message}; blockrun: ${blockrunErr.message})`)
+      if (blockrunErr?.outcome === 'settled' || blockrunErr?.outcome === 'uncertain') throw blockrunErr
+      throw unpaidError(`inference failed (rhizo: ${rhizoErr.message}; blockrun: ${blockrunErr.message})`)
     }
   }
 }
