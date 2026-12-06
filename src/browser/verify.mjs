@@ -4,8 +4,8 @@
 import { createPublicClient, http } from 'viem'
 import { sepolia, base } from 'viem/chains'
 import { normalize } from 'viem/ens'
-import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, hederaAccounts, usdc } from '../config.mjs'
-import { buildBooks, usdPerHbar } from '../books/books.mjs'
+import { BASE_GENESIS_BLOCK, SEPOLIA_RPC, builderWallets, chains, fleet, fleetEvm, hederaAccounts } from '../config.mjs'
+import { buildBooks, traceTargets, usdPerHbar } from '../books/books.mjs'
 import { baseRows, usdcTransfers, BASE_RPC } from '../books/base.mjs'
 import { createLineage } from '../books/lineage.mjs'
 import { ownedAccounts } from '../ens/read.mjs'
@@ -14,7 +14,6 @@ import { evaluate } from '../solvency.mjs'
 export const VERDICTS = { ok: 'recomputed', bad: 'mismatch', na: 'unavailable', reported: 'reported, not verified here' }
 
 const MIRROR = 'https://mainnet-public.mirrornode.hedera.com/api/v1'
-const isSystem = id => Number(id.split('.')[2]) <= 1000
 
 async function get(path, attempt = 0) {
   const res = await fetch(`${MIRROR}${path}`)
@@ -106,15 +105,19 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
         const hour = Math.floor(Number(t.consensus_timestamp) / 3600)
         if (!rates.has(hour)) rates.set(hour, usdPerHbar(await get(`/network/exchangerate?timestamp=${t.consensus_timestamp}`)))
       }
-      const largest = new Map()
-      for (const t of txs)
-        for (const e of [...(t.transfers ?? []), ...(t.token_transfers ?? [])])
-          // Same rule as the server: only USDC at or above dust makes a token sender worth tracing.
-          if (!isSystem(e.account) && !scope.hedera.includes(e.account)) largest.set(e.account, Math.max(largest.get(e.account) ?? 0, e.token_id ? (e.token_id === usdc.hederaId && Math.abs(e.amount) >= 1000 ? 1000 : 0) : Math.abs(e.amount)))
+      const exclude = new Set([...roots, ...scope.hedera])
+      const toTrace = traceTargets({ agent: account, txs, ledger, exclude })
       const traces = {}
-      for (const [a, v] of largest) if (v >= 1000) traces[a] = await lineage.trace(a, roots)
+      for (const a of toTrace) traces[a] = await lineage.trace(a, roots)
       for (const [a, t] of Object.entries(traces)) if (t.unverifiable) unverifiable.add(a)
-      const books = buildBooks({ agent: account, txs, ledger, isRelated: a => Boolean(traces[a]?.related), isUnverified: a => Boolean(traces[a]?.unverifiable), rateAt: ts => rates.get(Math.floor(Number(ts) / 3600)) })
+      const books = buildBooks({
+        agent: account,
+        txs,
+        ledger,
+        isRelated: a => roots.has(a) || scope.hedera.includes(a) || Boolean(traces[a]?.related),
+        isUnverified: a => Boolean(traces[a]?.unverifiable),
+        rateAt: ts => rates.get(Math.floor(Number(ts) / 3600)),
+      })
       rows.push(...books.rows.map(r => ({ ...r, chain: 'hedera:mainnet' })))
     }
     const asOf = Date.parse(claim.at) / 1000
@@ -154,7 +157,7 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
   })
 
   await check('lineage', 'Payers whose funding could not be read', async () => {
-    if (!unverifiable.size) return { verdict: VERDICTS.ok, detail: 'every counterparty above dust was traced to a verdict in this browser' }
+    if (!unverifiable.size) return { verdict: VERDICTS.ok, detail: 'every sale payer and outbound counterparty was traced to a verdict in this browser' }
     return { verdict: VERDICTS.reported, detail: `${[...unverifiable].join(', ')}: funding window not readable within the page budget; their payments are excluded from revenue` }
   })
 

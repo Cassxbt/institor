@@ -36,6 +36,39 @@ function movements(entries, agent, payer, fee) {
   return { mine, counterparties }
 }
 
+// Counterparties whose funding can affect the books: payers named on Hedera sale entries (plus any
+// co-sender on those sale transactions) and recipients of outbound value from the agent.
+export function traceTargets({ agent, txs, ledger, exclude = new Set() }) {
+  const targets = new Set()
+  const saleTxIds = new Set()
+  for (const e of ledger) {
+    if (e.type !== 'sale' || String(e.chain ?? '').startsWith('eip155')) continue
+    if (typeof e.payer === 'string' && e.payer && !isSystem(e.payer) && !exclude.has(e.payer)) targets.add(e.payer)
+    if (typeof e.tx === 'string') {
+      try {
+        saleTxIds.add(normalizeTxId(e.tx))
+      } catch {}
+    }
+  }
+  for (const tx of txs) {
+    if (tx.result !== 'SUCCESS') continue
+    const payer = payerOf(tx)
+    const fee = BigInt(tx.charged_tx_fee ?? 0)
+    const isSaleTx = saleTxIds.has(normalizeTxId(tx.transaction_id))
+    const legs = [
+      [tx.transfers ?? [], fee],
+      ...[...Map.groupBy(tx.token_transfers ?? [], t => t.token_id).values()].map(entries => [entries, 0n]),
+    ]
+    for (const [entries, legFee] of legs) {
+      const { mine, counterparties } = movements(entries, agent, payer, legFee)
+      if (mine < 0n || (mine > 0n && isSaleTx)) {
+        for (const [id] of counterparties) if (!exclude.has(id)) targets.add(id)
+      }
+    }
+  }
+  return [...targets]
+}
+
 // Splits the agent's net movement across the counterparties on the other side, in proportion to what
 // each moved, so the rows for a transaction always sum to exactly what the agent gained or lost.
 // Related counterparties are filled first, so a related payer cannot dilute its share behind an
