@@ -7,8 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="/assets/site.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0a'/%3E%3Ctext x='50%25' y='56%25' font-family='Georgia,serif' font-style='italic' font-size='44' text-anchor='middle' dominant-baseline='middle' fill='%23ede8dd'%3EI%3C/text%3E%3Ccircle cx='47' cy='18' r='5' fill='%23ff5b35'/%3E%3C/svg%3E">
   <title>For judges · Institor</title>
   <meta name="description" content="Eight ways an agent could fake its books, and what in Institor stops each one, with evidence.">
+  <meta property="og:title" content="For judges · Institor">
+  <meta property="og:description" content="Eight ways an agent could fake its books, and what in Institor stops each one, with evidence.">
 </head>
 <body>
   <div class="atmosphere" aria-hidden="true"></div>
@@ -29,14 +32,14 @@
     <section class="hero">
       <span class="eyebrow fade-up"><span class="pulse"></span>For judges</span>
       <h1 class="display words" data-words>Eight ways to cheat, <em>and what stops each.</em></h1>
-      <p class="lede fade-up" style="--delay:600ms">Agent revenue is easy to fake: pay yourself through a fresh wallet and call it traction. Institor is built so that every one of these moves is caught by a rule anyone can recompute. Each answer links to the code or the transaction.</p>
+      <p class="lede fade-up" style="--delay:600ms">Agent revenue is easy to fake: pay yourself through a fresh wallet and call it traction. Institor catches direct self-payment, two-hop funding links, unsolicited dust, missing receipts and tampered claims by rules anyone can recompute, and shows uncertainty openly instead of hiding it. Each answer links to the code or the transaction.</p>
       <div class="actions fade-up" style="--delay:750ms"><a class="btn primary large" href="/proof">Run the proof <span class="arrow">→</span></a><a class="btn large" href="https://github.com/Cassxbt/institor/blob/main/docs/SPEC.md" target="_blank" rel="noopener">Read the rules <span class="arrow">↗</span></a></div>
     </section>
 
     <div class="attacks">
       <article class="attack reveal">
         <h3>Pay yourself.<small>The builder buys the agent's service from his own wallet and calls it revenue.</small></h3>
-        <div class="answer"><p>The builder's wallets and every fleet account are pinned roots. A payment from any of them is booked as intercompany, never revenue. Every sale so far was a test purchase by our own parent, and the books say exactly that: outside revenue is <b id="rev">$0.00</b>.</p>
+        <div class="answer"><p>The builder's wallets and every fleet account are pinned roots. A payment from any of them is booked as intercompany, never revenue. <span id="rev-note">Outside revenue is <b id="rev">$0.00</b>.</span></p>
           <div class="evidence"><a class="chip" href="/#books">Scout's books</a><a class="chip" href="https://github.com/Cassxbt/institor/blob/main/src/books/books.mjs" target="_blank" rel="noopener">src/books/books.mjs ↗</a></div></div>
       </article>
       <article class="attack reveal">
@@ -51,12 +54,12 @@
       </article>
       <article class="attack reveal">
         <h3>Flood it with dust.<small>Spray tiny payments from many accounts to inflate payer counts or exhaust the checker.</small></h3>
-        <div class="answer"><p>Dust is judged per payment and never traced, so a spam flood costs nothing to check and earns nothing. This is live: account 0.0.10231006 sends one-tinybar dust to every new Hedera account, including ours, and censor reports it as dust with zero real payments.</p>
+        <div class="answer"><p>Unsolicited dust is not traced and earns nothing: only payers named on a sale receipt and counterparties of outbound value are traced. This is live: account 0.0.10231006 sends one-tinybar dust to every new Hedera account, including ours, and neither the books nor censor count it as revenue.</p>
           <div class="evidence"><a class="chip" href="https://hashscan.io/mainnet/account/0.0.10231006" target="_blank" rel="noopener">0.0.10231006 on HashScan ↗</a><a class="chip" href="https://github.com/Cassxbt/institor/blob/main/src/products/censor.mjs" target="_blank" rel="noopener">src/products/censor.mjs ↗</a></div></div>
       </article>
       <article class="attack reveal">
         <h3>Pay with money that never arrives.<small>Send a payment that fails to settle, after the agent has already spent on inference.</small></h3>
-        <div class="answer"><p>Payments settle through Blocky402 before the service runs (x402 upfront). No work is done and no inference is bought for a payment that has not settled. The sale is written to the agent's own Hedera ledger after settlement.</p>
+        <div class="answer"><p>Payments settle through Blocky402 before the service runs (x402 upfront). No work is done and no inference is bought for a payment that has not settled. The sale is written and awaited on the agent's Hedera ledger after delivery with a sha256 hash of the response; if the handler throws after settlement, a failed entry is recorded instead.</p>
           <div class="evidence"><a class="chip" href="https://github.com/Cassxbt/institor/blob/main/src/index.mjs" target="_blank" rel="noopener">src/index.mjs ↗</a><a class="chip" href="https://hashscan.io/mainnet/topic/0.0.10977861" target="_blank" rel="noopener">scout's ledger ↗</a></div></div>
       </article>
       <article class="attack reveal">
@@ -85,7 +88,7 @@
         <div class="limit-card reveal"><h4>Names live on Sepolia.</h4><p>The ENS names and their records are on ENSv2 Sepolia. Money, ledgers and payments are on Hedera mainnet and Base.</p></div>
         <div class="limit-card reveal"><h4>Ten percent is a trigger, not a cap.</h4><p>The reaper runs hourly on GitHub Actions, which is best effort, and the service caches ENS status for a minute. An agent can lose more than its limit before the next run catches it.</p></div>
         <div class="limit-card reveal"><h4>ENS gates selling, not the wallet.</h4><p>Revoking the ENS role stops our service from selling for that agent. It does not take the agent's key away: what ends its spending is the parent sweeping its balances home.</p></div>
-        <div class="limit-card reveal"><h4>Payment is not proof of delivery.</h4><p>A settled payment proves the buyer paid. The sale is written to the agent's ledger after settlement and retried if the write fails, but there is no refund flow yet if the work fails after payment.</p></div>
+        <div class="limit-card reveal"><h4>Payment is not proof of delivery.</h4><p>A settled payment proves the buyer paid. A sale entry is written after delivery with the sha256 of the response body, and a failure after settlement logs a failed entry showing money owed back, though there is no automatic refund flow yet.</p></div>
       </div>
     </section>
 
@@ -100,7 +103,20 @@
     navShadow()
     reveal()
     const books = await Promise.all(['scout', 'censor'].map(l => api('/api/books/' + l).catch(() => null)))
-    if (books.every(Boolean)) document.getElementById('rev').textContent = usd(books.reduce((a, b) => a + b.totals.revenueUsd, 0), 2)
+    if (books.every(Boolean)) {
+      const total = books.reduce((a, b) => a + b.totals.revenueUsd, 0)
+      const note = document.getElementById('rev-note')
+      const b = document.createElement('b')
+      b.id = 'rev'
+      b.textContent = usd(total, 2)
+      note.replaceChildren(
+        total === 0
+          ? 'Every sale so far was a test purchase by our own parent, and the books say exactly that: outside revenue is '
+          : 'Outside revenue verified from unrelated payers is ',
+        b,
+        '.',
+      )
+    }
   </script>
 </body>
 </html>
