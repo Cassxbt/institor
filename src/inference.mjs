@@ -28,9 +28,11 @@ function parseJson(raw) {
   }
 }
 
+const errMsg = e => (e instanceof Error ? e.message : String(e))
+
 function extractUsableText(raw) {
   const body = parseJson(raw)
-  const content = body?.choices?.[0]?.message?.content
+  const content = Array.isArray(body?.choices) ? body.choices[0]?.message?.content : null
   return typeof content === 'string' && content.trim().length > 0 ? content : null
 }
 
@@ -70,6 +72,9 @@ async function paidChat({ agent, vendor, chain, asset, endpoint, model, prompt, 
   // Track the exact moment a signed payment leaves the process and re-attach reqSignal on every hop
   // (probe and paid retry) because Request.clone() inside @x402/fetch does not reliably forward aborts.
   const trackedFetch = (input, init) => {
+    if (reqSignal.aborted) {
+      return Promise.reject(reqSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    }
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
     if (headers.has('payment-signature') || headers.has('x-payment')) dispatched = true
     return fetchImpl(input, { ...init, signal: reqSignal })
@@ -85,32 +90,33 @@ async function paidChat({ agent, vendor, chain, asset, endpoint, model, prompt, 
     })
   } catch (e) {
     if (dispatched) {
-      throw uncertainError(`${vendor} inference failed after payment dispatch: ${e.message}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
+      throw uncertainError(`${vendor} inference failed after payment dispatch: ${errMsg(e)}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
     }
-    throw unpaidError(`${vendor} inference failed before payment dispatch: ${e.message}`, e)
+    throw unpaidError(`${vendor} inference failed before payment dispatch: ${errMsg(e)}`, e)
   }
 
   // Decode settlement evidence before reading the body so a broken stream can never erase a confirmed charge.
-  const header = res.headers.get('payment-response')
+  const header = res.headers.get('payment-response') || res.headers.get('x-payment-response')
   let settlement = null
   if (header) {
     try {
       settlement = decodePaymentResponseHeader(header)
     } catch {}
   }
-  const cost = settlement?.success && settlement.transaction && quoted
-    ? { type: 'cost', what: 'inference', chain, tx: settlement.transaction, asset, amount: quoted.amount, vendor }
+  const tx = typeof settlement?.transaction === 'string' ? settlement.transaction.trim() : ''
+  const cost = settlement?.success === true && tx && quoted
+    ? { type: 'cost', what: 'inference', chain, tx, asset, amount: quoted.amount, vendor }
     : null
 
   let raw
   try {
     raw = await res.text()
   } catch (bodyErr) {
-    if (cost) throw settledError(agent, `${vendor} inference body failed after settlement: ${bodyErr.message}`, cost)
+    if (cost) throw settledError(agent, `${vendor} inference body failed after settlement: ${errMsg(bodyErr)}`, cost)
     if (dispatched && settlement?.success !== false) {
-      throw uncertainError(`${vendor} inference body failed with unknown settlement: ${bodyErr.message}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
+      throw uncertainError(`${vendor} inference body failed with unknown settlement: ${errMsg(bodyErr)}`, quoted ? { vendor, chain, asset, amount: quoted.amount } : null)
     }
-    throw unpaidError(`${vendor} inference body failed: ${bodyErr.message}`, bodyErr)
+    throw unpaidError(`${vendor} inference body failed: ${errMsg(bodyErr)}`, bodyErr)
   }
 
   if (!res.ok || !cost) {
@@ -128,20 +134,26 @@ async function paidChat({ agent, vendor, chain, asset, endpoint, model, prompt, 
 }
 
 export async function askRhizo(agent, prompt, { maxTokens = 160, cap = RHIZO_MAX_TINYBARS, timeoutMs = 12_000, signal, fetch: fetchImpl = fetch, hederaScheme, hederaAccount } = {}) {
-  const accountId = hederaAccount ?? accounts[agent.key]
-  const scheme = hederaScheme
-    ? hederaScheme(agent)
-    : (() => {
-        if (!accountId) throw unpaidError(`${agent.key} has no Hedera account id`)
-        const { privateKey } = keyOf(agent.key)
-        const signer = createClientHederaSigner(accountId, PrivateKey.fromStringECDSA(privateKey.slice(2)), { network: 'hedera:mainnet' })
-        return new ExactHederaScheme(signer)
-      })()
+  let client
+  try {
+    const accountId = hederaAccount ?? accounts[agent.key]
+    const scheme = hederaScheme
+      ? hederaScheme(agent)
+      : (() => {
+          if (!accountId) throw unpaidError(`${agent.key} has no Hedera account id`)
+          const { privateKey } = keyOf(agent.key)
+          const signer = createClientHederaSigner(accountId, PrivateKey.fromStringECDSA(privateKey.slice(2)), { network: 'hedera:mainnet' })
+          return new ExactHederaScheme(signer)
+        })()
 
-  const client = new x402Client()
-    .register('hedera:mainnet', scheme)
-    .setSpendControls({ allowedAssets: [{ network: 'hedera:mainnet', asset: '0.0.0', maxAmountPerPayment: cap.toString() }] })
-    .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0' && BigInt(a.amount) <= cap))
+    client = new x402Client()
+      .register('hedera:mainnet', scheme)
+      .setSpendControls({ allowedAssets: [{ network: 'hedera:mainnet', asset: '0.0.0', maxAmountPerPayment: cap.toString() }] })
+      .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'hedera:mainnet' && a.asset === '0.0.0' && BigInt(a.amount) <= cap))
+  } catch (e) {
+    if (e?.outcome === 'unpaid') throw e
+    throw unpaidError(`rhizo inference setup failed: ${errMsg(e)}`, e)
+  }
 
   return paidChat({
     agent,
@@ -160,11 +172,17 @@ export async function askRhizo(agent, prompt, { maxTokens = 160, cap = RHIZO_MAX
 }
 
 export async function askBlockRun(agent, prompt, { maxTokens = 160, cap = BLOCKRUN_MAX_ATOMIC, timeoutMs = 12_000, signal, fetch: fetchImpl = fetch, evmScheme } = {}) {
-  const scheme = evmScheme ? evmScheme(agent) : new ExactEvmScheme(account(agent.key))
-  const client = new x402Client()
-    .register('eip155:8453', scheme)
-    .setSpendControls({ allowedAssets: [{ network: 'eip155:8453', asset: usdc.base, maxAmountPerPayment: cap.toString() }] })
-    .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'eip155:8453' && a.asset.toLowerCase() === usdc.base.toLowerCase() && BigInt(a.amount) <= cap))
+  let client
+  try {
+    const scheme = evmScheme ? evmScheme(agent) : new ExactEvmScheme(account(agent.key))
+    client = new x402Client()
+      .register('eip155:8453', scheme)
+      .setSpendControls({ allowedAssets: [{ network: 'eip155:8453', asset: usdc.base, maxAmountPerPayment: cap.toString() }] })
+      .registerPolicy((_, accepts) => accepts.filter(a => a.network === 'eip155:8453' && a.asset.toLowerCase() === usdc.base.toLowerCase() && BigInt(a.amount) <= cap))
+  } catch (e) {
+    if (e?.outcome === 'unpaid') throw e
+    throw unpaidError(`blockrun.ai inference setup failed: ${errMsg(e)}`, e)
+  }
 
   return paidChat({
     agent,
@@ -193,7 +211,7 @@ export async function ask(agent, prompt, { rhizoCap = RHIZO_MAX_TINYBARS, blockr
       return await askBlockRun(agent, prompt, { ...rest, cap: blockrunCap })
     } catch (blockrunErr) {
       if (blockrunErr?.outcome === 'settled' || blockrunErr?.outcome === 'uncertain') throw blockrunErr
-      throw unpaidError(`inference failed (rhizo: ${rhizoErr.message}; blockrun: ${blockrunErr.message})`)
+      throw unpaidError(`inference failed (rhizo: ${errMsg(rhizoErr)}; blockrun: ${errMsg(blockrunErr)})`)
     }
   }
 }

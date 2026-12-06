@@ -303,3 +303,44 @@ test('/api/books/:label stamps claim.at before booksOf runs and passes matching 
   assert.ok(Date.parse(body.at) < finishedAt, `claim.at (${body.at}) should precede booksOf completion (${new Date(finishedAt).toISOString()})`)
   assert.equal(receivedAsOf, Date.parse(body.at) / 1000)
 })
+
+test('ENS gate fails closed with 503 on RPC errors, caches production unpaid probes, and bypasses cache on canary', async () => {
+  const counts = { 'scout.institor.eth': 0, 'canary.institor.eth': 0 }
+  let mode = 'solvent'
+  const app = createApp({
+    readStatus: async name => {
+      counts[name] = (counts[name] ?? 0) + 1
+      if (mode === 'error') throw new Error('sepolia rpc down')
+      return mode
+    },
+    facilitator: stubFacilitator(),
+    canaryAccount: '0.0.9990001',
+    canaryEvm: '0x1111111111111111111111111111111111111111',
+    canaryLedger: '0.0.9990002',
+    canaryResolver: '0x2222222222222222222222222222222222222222',
+  })
+
+  // Unpaid production probes reuse the 60s cache; unpaid canary probes always read ENS fresh.
+  assert.equal((await app.fetch(new Request('http://localhost/scout/read'))).status, 402)
+  assert.equal((await app.fetch(new Request('http://localhost/scout/read'))).status, 402)
+  assert.equal(counts['scout.institor.eth'], 1)
+
+  assert.equal((await app.fetch(new Request('http://localhost/canary/ping'))).status, 402)
+  assert.equal((await app.fetch(new Request('http://localhost/canary/ping'))).status, 402)
+  assert.equal(counts['canary.institor.eth'], 2)
+
+  // Empty status string formats cleanly as "not active" rather than double spaces.
+  mode = ''
+  const emptyRes = await app.fetch(new Request('http://localhost/canary/ping'))
+  assert.equal(emptyRes.status, 410)
+  assert.match((await emptyRes.json()).error, /is not active on ENS/)
+
+  // ENS RPC outage fails closed with 503 on both paid production calls and test routes.
+  mode = 'error'
+  const errCanary = await app.fetch(new Request('http://localhost/canary/ping'))
+  assert.equal(errCanary.status, 503)
+  assert.equal(errCanary.headers.get('payment-required'), null)
+  const errScoutPaid = await app.fetch(new Request('http://localhost/scout/read', { headers: { 'payment-signature': 'e30=' } }))
+  assert.equal(errScoutPaid.status, 503)
+  assert.equal(errScoutPaid.headers.get('payment-required'), null)
+})

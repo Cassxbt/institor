@@ -191,13 +191,15 @@ test('known settlement plus body stream failure preserves cost and never invokes
   const brBrokenFetch = async (input, init = {}) => {
     const url = input instanceof Request ? input.url : String(input)
     if (url === RHIZO_ENDPOINT) return new Response('down', { status: 503 })
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+    if (headers.has('payment-signature')) paidBlockRun.push('blockrun')
     return streamBrokenFetch(input, init)
   }
   await assert.rejects(
     ask(agent, 'test prompt', { fetch: brBrokenFetch, hederaScheme: fakeScheme, evmScheme: fakeScheme }),
     err => err.outcome === 'settled' && err.settled === true && err.cost?.vendor === 'blockrun.ai' && err.cost?.tx === '0xdef',
   )
-  assert.equal(paidBlockRun.length, 0)
+  assert.deepEqual(paidBlockRun, ['blockrun'])
 })
 
 test('post-dispatch transport failure or timeout returns uncertain outcome without calling BlockRun, while explicit unpaid rejection can fall back', async () => {
@@ -247,10 +249,18 @@ test('post-dispatch transport failure or timeout returns uncertain outcome witho
 
   // Pre-dispatch caller abort must not fall back either.
   const ac = new AbortController()
+  let abortBlockRunCalled = false
   ac.abort(new Error('caller cancelled'))
   await assert.rejects(
-    ask(agent, 'test prompt', { signal: ac.signal, fetch: async () => { throw ac.signal.reason }, hederaScheme: fakeScheme, evmScheme: () => { throw new Error('must not call BlockRun') } }),
+    ask(agent, 'test prompt', {
+      signal: ac.signal,
+      fetch: async () => { throw ac.signal.reason },
+      hederaScheme: fakeScheme,
+      evmScheme: () => { abortBlockRunCalled = true; return fakeScheme() },
+    }),
+    err => err.outcome === 'unpaid' && err.dispatched === false && /caller cancelled/.test(err.message),
   )
+  assert.equal(abortBlockRunCalled, false)
 
   // Explicit settlement.success === false proves Rhizo did NOT settle -> safe fallback to BlockRun.
   const rejectedFetch = async (input, init = {}) => {
@@ -283,6 +293,7 @@ test('paid HTTP 200 with invalid JSON, missing choices, empty text, or non-strin
     JSON.stringify({ choices: [] }),
     JSON.stringify({ choices: [{ message: { content: '   ' } }] }),
     JSON.stringify({ choices: [{ message: { content: 42 } }] }),
+    JSON.stringify({ choices: { '0': { message: { content: 'non-array choices' } } } }),
   ]
   for (const bodyText of badBodies) {
     let blockrunCalled = false
@@ -303,4 +314,90 @@ test('paid HTTP 200 with invalid JSON, missing choices, empty text, or non-strin
     )
     assert.equal(blockrunCalled, false)
   }
+})
+
+test('strict settlement validation, x-payment-response fallback, pre-dispatch setup fallback, and abort during signing', async () => {
+  // 1. Malformed settlement fields must never be accepted as settled or fall back.
+  const badSettlements = [
+    { success: true, transaction: '   ', network: 'hedera:mainnet' },
+    { success: true, transaction: 12345, network: 'hedera:mainnet' },
+    { success: 'false', transaction: '0.0.10571514@1796520000.000000099', network: 'hedera:mainnet' },
+  ]
+  for (const headerObj of badSettlements) {
+    let blockrunCalled = false
+    const fn = async (input, init = {}) => {
+      const url = input instanceof Request ? input.url : String(input)
+      const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+      if (!headers.has('payment-signature')) {
+        return new Response('{}', { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url }, accepts: [{ scheme: 'exact', network: 'hedera:mainnet', amount: '6000000', asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } }] }) } })
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'payment-response': b64(headerObj) },
+      })
+    }
+    await assert.rejects(
+      ask(agent, 'test prompt', { fetch: fn, hederaScheme: fakeScheme, evmScheme: () => { blockrunCalled = true; return fakeScheme() } }),
+      err => err.outcome === 'uncertain' && err.settled !== true,
+    )
+    assert.equal(blockrunCalled, false)
+  }
+
+  // 2. Legacy x-payment-response header is recognised and transaction id is trimmed.
+  const legacyFetch = async (input, init = {}) => {
+    const url = input instanceof Request ? input.url : String(input)
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+    if (!headers.has('payment-signature')) {
+      return new Response('{}', { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url }, accepts: [{ scheme: 'exact', network: 'hedera:mainnet', amount: '6000000', asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } }] }) } })
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'legacy ok' } }] }), {
+      status: 200,
+      headers: { 'x-payment-response': b64({ success: true, transaction: ' 0.0.10571514@1796520000.000000010 ', network: 'hedera:mainnet' }) },
+    })
+  }
+  const legacyRes = await ask(agent, 'test prompt', { fetch: legacyFetch, hederaScheme: fakeScheme, evmScheme: () => { throw new Error('no fallback') } })
+  assert.equal(legacyRes.text, 'legacy ok')
+  assert.equal(legacyRes.cost.tx, '0.0.10571514@1796520000.000000010')
+
+  // 3. Pre-dispatch setup failure on Rhizo is tagged unpaid and falls back to BlockRun.
+  const { fn: brOnlyFetch } = mockFetch({ blockrunAmount: '2000' })
+  const setupFb = await ask(agent, 'test prompt', {
+    fetch: brOnlyFetch,
+    hederaScheme: () => { throw new Error('missing hedera signer') },
+    evmScheme: fakeScheme,
+  })
+  assert.equal(setupFb.text, 'blockrun answer')
+  assert.equal(setupFb.cost.vendor, 'blockrun.ai')
+
+  // 4. Abort firing during signing before dispatch must stay unpaid and never send payment-signature.
+  const signingAc = new AbortController()
+  let paidSent = false
+  let brAfterAbort = false
+  const abortingScheme = () => ({
+    scheme: 'exact',
+    createPaymentPayload: async (version, req) => {
+      signingAc.abort(null)
+      return { x402Version: version, accepted: req, payload: { transaction: 'dGVzdA==' } }
+    },
+  })
+  const probeOnlyFetch = async (input, init = {}) => {
+    const url = input instanceof Request ? input.url : String(input)
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+    if (headers.has('payment-signature') || headers.has('x-payment')) {
+      paidSent = true
+      return new Response('should not reach server', { status: 500 })
+    }
+    return new Response('{}', { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url }, accepts: [{ scheme: 'exact', network: 'hedera:mainnet', amount: '6000000', asset: '0.0.0', payTo: '0.0.10976418', maxTimeoutSeconds: 300, extra: { feePayer: '0.0.10571514' } }] }) } })
+  }
+  await assert.rejects(
+    ask(agent, 'test prompt', {
+      signal: signingAc.signal,
+      fetch: probeOnlyFetch,
+      hederaScheme: abortingScheme,
+      evmScheme: () => { brAfterAbort = true; return fakeScheme() },
+    }),
+    err => err.outcome === 'unpaid' && err.dispatched === false && !(err instanceof TypeError),
+  )
+  assert.equal(paidSent, false)
+  assert.equal(brAfterAbort, false)
 })

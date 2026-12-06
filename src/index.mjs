@@ -70,7 +70,7 @@ async function note(agent, prompt) {
     return { text: r.text, paidBy: ensName(agent), cost }
   } catch (e) {
     if (e?.settled && e?.cost) waitUntil(record(agent, e.cost))
-    console.error('inference skipped', e.message)
+    console.error('inference skipped', e?.message ?? String(e))
     const skipped =
       e?.outcome === 'settled' ? 'inference settled but returned an unusable answer'
       : e?.outcome === 'uncertain' ? 'inference payment outcome uncertain; fallback skipped'
@@ -402,7 +402,7 @@ export function createApp({
       }
       if (status !== 'solvent') {
         if (paying || s.test) statusCache.evict(name)
-        return c.json({ error: `${name} is ${status ?? 'not active'} on ENS and is not selling` }, 410)
+        return c.json({ error: `${name} is ${status || 'not active'} on ENS and is not selling` }, 410)
       }
       return (await s.validate(c, { accountExists })) ?? next()
     })
