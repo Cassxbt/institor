@@ -11,6 +11,7 @@ import { HTTPFacilitatorClient } from '@x402/core/server'
 import { bazaarResourceServerExtension, declareDiscoveryExtension } from '@x402/extensions/bazaar'
 import { ExactHederaScheme } from '@x402/hedera/exact/server'
 import { SEPOLIA_RPC, allAgents, fleet, fleetEvm } from './config.mjs'
+import { canaryDeployment } from './canary-deployment.mjs'
 import { accounts, mirrorOrNull as get } from './hedera.mjs'
 import { append, ledgerOf, read as readLedger } from './ledger.mjs'
 import { ask } from './inference.mjs'
@@ -226,10 +227,12 @@ export function createApp({
   canaryAccount = accounts.canary,
   canaryEvm = fleetEvm.canary,
   canaryLedger = ledgerOf('canary'),
+  canaryResolver = canaryDeployment?.resolver,
   accountExists = id => exists(id, () => get(`/accounts/${id}?transactions=false`).then(Boolean)),
 } = {}) {
-  const activeServices = { ...services, ...(canaryAccount ? testServices : {}) }
-  const activeTests = canaryAccount && canaryEvm ? fleet.test : []
+  const canaryReady = Boolean(canaryAccount && canaryEvm && canaryLedger && canaryResolver)
+  const activeServices = { ...services, ...(canaryReady ? testServices : {}) }
+  const activeTests = canaryReady ? fleet.test : []
   const payToOf = s => (s.agent === 'canary' ? canaryAccount : accounts[s.agent])
   const canonicalServices = new Map(Object.keys(activeServices).map(p => [p.toLowerCase(), p]))
   const routes = Object.fromEntries(
@@ -356,7 +359,7 @@ export function createApp({
 
   app.get('/api', c => {
     const formatService = ([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: payToOf(s), ens: ensName(agentOf(s)), description: s.description })
-    const testList = canaryAccount ? Object.entries(testServices).map(formatService) : []
+    const testList = canaryReady ? Object.entries(testServices).map(formatService) : []
     return json(c, {
       fleet: fleet.parent.name,
       services: Object.entries(services).map(formatService),

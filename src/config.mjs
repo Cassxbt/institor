@@ -57,6 +57,8 @@ export const fleet = {
 }
 
 export const allAgents = () => [...fleet.agents, ...fleet.test]
-export const activeTestAgents = () => fleet.test.filter(a => Boolean(hederaAccounts[a.key] && fleetEvm[a.key]))
+// Only activate canary once all four provisioning stages (key, account, ledger, ens) have recorded their ids.
+export const isCanaryReady = (dep = canaryDeployment) => Boolean(dep?.hedera && dep?.evm && dep?.ledger && dep?.resolver)
+export const activeTestAgents = (dep = canaryDeployment) => (isCanaryReady(dep) ? fleet.test : [])
 
 export const account = role => privateKeyToAccount(keyOf(role).privateKey)

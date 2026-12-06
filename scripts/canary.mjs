@@ -20,7 +20,9 @@ import { agentCalls, dnsName, statusSetter } from '../src/ens/profile.mjs'
 
 const STAGES = new Set(['key', 'account', 'ledger', 'ens', 'spend', 'revive'])
 const CANARY_NAME = `canary.${fleet.parent.name}`
-const SEED_HBAR = 3
+// 7 HBAR seed -> 0.70 HBAR loss limit, clearing Hedera's ~0.44 HBAR topic creation fee with room for
+// ~4 real Rhizo HBAR inference calls (~0.068 HBAR each); ~6.25 HBAR sweeps back to parent at shutdown.
+export const SEED_HBAR = 7
 const YEAR = 31_536_000n
 const RESOLVER_VERSION = 3n
 const KEYS_FILE = new URL('../.keys/agents.json', import.meta.url)
@@ -28,7 +30,7 @@ const STATE_FILE = new URL('../deployments/canary.json', import.meta.url)
 const SEPOLIA_STATE = new URL('../deployments/sepolia.json', import.meta.url)
 
 export function parseCanaryArgs(argv) {
-  const send = argv.includes('--send')
+  const send = argv.includes('--send') || argv.includes('--execute')
   const pos = argv.filter(a => !a.startsWith('--'))
   const [stage, rawCount] = pos
   if (!stage || !STAGES.has(stage)) {
@@ -37,6 +39,20 @@ export function parseCanaryArgs(argv) {
   const count = stage === 'spend' && rawCount !== undefined ? Number(rawCount) : 5
   if (!Number.isInteger(count) || count < 1) throw new Error('spend count must be a positive integer')
   return { stage, send, count }
+}
+
+function revertReason(e) {
+  let cur = e
+  while (cur) {
+    if (cur.name === 'ContractFunctionRevertedError' || cur.data?.errorName) {
+      const name = cur.data?.errorName
+      const args = Array.isArray(cur.data?.args) && cur.data.args.length ? `(${cur.data.args.join(', ')})` : ''
+      return name ? `${name}${args}` : (cur.shortMessage ?? cur.message)
+    }
+    cur = cur.cause
+  }
+  if (/reverted/i.test(e?.shortMessage ?? '') || /reverted/i.test(e?.message ?? '')) return e.shortMessage ?? e.message
+  return null
 }
 
 export async function simulateRevive({ resolver, canaryEvm, simulateContract }) {
@@ -50,7 +66,9 @@ export async function simulateRevive({ resolver, canaryEvm, simulateContract }) 
     })
     return { allowed: true, reason: null }
   } catch (e) {
-    return { allowed: false, reason: e.shortMessage ?? e.message }
+    const reason = revertReason(e)
+    if (!reason) throw e
+    return { allowed: false, reason }
   }
 }
 
@@ -103,6 +121,7 @@ async function stageAccount(send) {
     return
   }
   const parent = await balanceOf(accounts.parent)
+  if (!parent) throw new Error(`could not read parent balance for ${accounts.parent}`)
   console.log(`parent ${accounts.parent}: ${parent.hbar} HBAR`)
   console.log(`canary -> ${evm} (new account): +${SEED_HBAR} HBAR`)
   if (SEED_HBAR > parent.hbar - 5) throw new Error('seed would leave the parent under 5 HBAR')
@@ -167,7 +186,7 @@ async function stageEns(send) {
   const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
   const statusResource = BigInt(keccak256(stringToHex('agent-status')))
 
-  const hasResolver = state.resolver && (await client.getCode({ address: state.resolver })) !== '0x'
+  const hasResolver = Boolean(state.resolver && (await client.getCode({ address: state.resolver })))
   const registered = await client.readContract({ address: subRegistry, abi: registryAbi, functionName: 'getResolver', args: ['canary'] })
   const hasRole = hasResolver
     ? Boolean((await client.readContract({ address: state.resolver, abi: resolverAbi, functionName: 'roles', args: [statusResource, state.evm] })) & ROLE_SET_TEXT)
@@ -231,7 +250,7 @@ async function stageEns(send) {
 
 async function stageSpend(count, send) {
   const state = readState()
-  if (!state.hedera || !state.ledger) throw new Error('run account, ledger and ens stages before spend')
+  if (!state.hedera || !state.ledger || !state.resolver) throw new Error('run account, ledger and ens stages before spend')
   const books = await booksOf('canary')
   const verdict = evaluate(books, accounts.parent, fleetEvm.parent)
   console.log(`canary books: ${verdict.status} (net $${verdict.netUsd.toFixed(6)}, limit $${(verdict.lossLimitUsd ?? 0).toFixed(6)}, headroom $${(verdict.headroomUsd ?? 0).toFixed(6)})`)

@@ -207,6 +207,7 @@ test('canary test route enforces the ENS gate (402 while solvent, 410 after shut
     canaryAccount: '0.0.9990001',
     canaryEvm: '0x1111111111111111111111111111111111111111',
     canaryLedger: '0.0.9990002',
+    canaryResolver: '0x2222222222222222222222222222222222222222',
     readAgentEns: async (_c, name) => ({ name, status, endpoints: { x402: '', web: '' }, paymentPreference: [], accounts: {} }),
   })
 
@@ -244,6 +245,7 @@ test('production routes advertise valid x402 Bazaar discovery metadata while can
     canaryAccount: '0.0.9990001',
     canaryEvm: '0x1111111111111111111111111111111111111111',
     canaryLedger: '0.0.9990002',
+    canaryResolver: '0x2222222222222222222222222222222222222222',
   })
 
   const scoutRes = await app.fetch(new Request('https://institor-inky.vercel.app/scout/read'))
