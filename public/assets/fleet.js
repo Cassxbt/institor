@@ -124,6 +124,22 @@ const amountOf = r => {
   return isUsdc ? `${(n / 1e6).toFixed(4)} USDC` : `${(n / 1e8).toFixed(4)} ℏ`
 }
 
+const logicalParentEntries = entries => {
+  const seenShutdown = new Set()
+  const seenSweepOp = new Set()
+  return (entries ?? []).filter(e => {
+    if (e?.type === 'shutdown') {
+      if (seenShutdown.has(e.agent)) return false
+      seenShutdown.add(e.agent)
+    } else if (e?.type === 'sweep' && !e.partial && e.op_id) {
+      const key = `${e.agent}:${e.op_id}`
+      if (seenSweepOp.has(key)) return false
+      seenSweepOp.add(key)
+    }
+    return true
+  })
+}
+
 const describe = e =>
   e.type === 'spec' ? [el('b', {}, 'Rules anchored'), ` sha256 ${e.sha256.slice(0, 10)}…`]
   : e.type === 'verdict' ? [el('b', {}, e.agent.split('.')[0]), ` ${e.status}, net ${usd(Number(e.net_usd))}, headroom ${usd(Number(e.headroom_usd))}`]
@@ -159,7 +175,7 @@ function panel(fleet, books, parent) {
     topic.href = hashscan.topic(parent.ledger)
     topic.textContent = parent.ledger
     document.getElementById('feed').replaceChildren(
-      ...[...parent.entries].filter(e => e.type !== 'note').reverse().slice(0, 6).map((e, k) => el('li', { style: `--k:${k}` }, el('span', { class: 'seq' }, `#${e.sequence}`), el('span', { class: 'what' }, ...describe(e)), el('span', { class: 'when' }, e.at ? ago(e.at) : ''))),
+      ...logicalParentEntries(parent.entries).filter(e => e.type !== 'note').reverse().slice(0, 6).map((e, k) => el('li', { style: `--k:${k}` }, el('span', { class: 'seq' }, `#${e.sequence}`), el('span', { class: 'what' }, ...describe(e)), el('span', { class: 'when' }, e.at ? ago(e.at) : ''))),
     )
   }
 }
@@ -248,7 +264,7 @@ function card(agent, b) {
 function testAgentCard(agent, b, parent) {
   const t = b?.totals
   const seeded = Boolean(b && Number.isFinite(b.verdict?.seedUsd) && Number.isFinite(b.verdict?.lossLimitUsd))
-  const shutdown = parent?.entries?.find(e => e.type === 'shutdown' && e.agent === agent.ens.name) ?? null
+  const shutdown = logicalParentEntries(parent?.entries).find(e => e.type === 'shutdown' && e.agent === agent.ens.name) ?? null
   const ok = agent.ens.status === 'solvent'
   const sepoliaTx = h => `https://sepolia.etherscan.io/tx/${h}`
   const hederaTxId = id => `https://hashscan.io/mainnet/transaction/${id.replace('@', '-').replace(/\.(?=\d+$)/, '-')}`

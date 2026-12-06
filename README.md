@@ -5,7 +5,7 @@
 [![Hedera mainnet](https://img.shields.io/badge/Hedera-mainnet-222?logo=hedera)](https://hashscan.io/mainnet/topic/0.0.10977951)
 [![ENSv2](https://img.shields.io/badge/ENSv2-Sepolia-5298FF?logo=ethereum&logoColor=white)](https://sepolia.app.ens.domains/institor.eth)
 [![x402](https://img.shields.io/badge/x402-Blocky402-ff5b35)](https://api.blocky402.com/supported)
-[![tests](https://img.shields.io/badge/tests-119%20without%20keys-2f6b4f)](#run-it)
+[![tests](https://img.shields.io/badge/tests-123%20without%20keys-2f6b4f)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
 **Live** https://institor-inky.vercel.app · **Verify in your browser** [/proof](https://institor-inky.vercel.app/proof) · **Eight ways to cheat** [/judges](https://institor-inky.vercel.app/judges) · **Rules** [docs/SPEC.md](docs/SPEC.md)
@@ -89,7 +89,7 @@ flowchart LR
 | ENS names, records and permissions | Live on ENSv2 Sepolia (`institor.eth`, `scout.institor.eth`, `censor.institor.eth`) |
 | Bazaar discovery metadata | Declared on `/scout/read` and `/censor/check` in this branch; indexed by Blocky402 once deployed and settled |
 | Outside revenue | Shown live on the site as it is; every purchase from our own wallets is booked as intercompany |
-| Shutdown | Hourly reaper (best effort): single-tx atomic ENS revoke + status flip + endpoint clear, followed by multi-step HTS/HBAR/Base sweeps and HCS statement with partial-sweep recovery and public-chain receipt reconciliation; `scripts/canary.mjs` provisions a labelled test agent (`canary.institor.eth`) outside production totals once activated by the operator |
+| Shutdown | Hourly reaper (best effort): single-tx atomic ENS revoke + status flip + endpoint clear, followed by multi-step HTS/HBAR/Base sweeps and at-least-once HCS statements (`op_id`-deduplicated logically) with bounded post-shutdown reconciliation and pending-evidence deferral; `scripts/canary.mjs` provisions a labelled test agent (`canary.institor.eth`) outside production totals once activated by the operator |
 
 ## Limits we state rather than hide
 
@@ -105,7 +105,7 @@ flowchart LR
 
 ```bash
 npm ci
-npm test                         # 119 tests run without keys (one more runs with keys)
+npm test                         # 123 tests run without keys (one more runs with keys)
 node scripts/books.mjs censor    # rebuild an agent's books from public data
 node scripts/reaper.mjs          # dry run of the solvency check
 ```
