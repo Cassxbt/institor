@@ -90,7 +90,10 @@ function namer(fleet) {
     ['0.0.10976418', 'Rhizo'],
     ['0.0.10571514', 'Blocky402'],
   ])
-  for (const a of fleet.agents) names.set(a.hedera, a.ens.name).set(a.base.toLowerCase(), a.ens.name)
+  for (const a of [...fleet.agents, ...(fleet.testAgents ?? [])]) {
+    if (a.hedera) names.set(a.hedera, a.ens.name)
+    if (a.base) names.set(a.base.toLowerCase(), a.ens.name)
+  }
   return id => names.get(String(id).toLowerCase()) ?? names.get(id) ?? short(id)
 }
 
@@ -242,6 +245,49 @@ function card(agent, b) {
   return node
 }
 
+function testAgentCard(agent, b, parent) {
+  const t = b?.totals
+  const seeded = Boolean(b && Number.isFinite(b.verdict?.seedUsd) && Number.isFinite(b.verdict?.lossLimitUsd))
+  const shutdown = parent?.entries?.find(e => e.type === 'shutdown' && e.agent === agent.ens.name) ?? null
+  const ok = agent.ens.status === 'solvent'
+  const sepoliaTx = h => `https://sepolia.etherscan.io/tx/${h}`
+  const hederaTxId = id => `https://hashscan.io/mainnet/transaction/${id.replace('@', '-').replace(/\.(?=\d+$)/, '-')}`
+
+  const facts = [
+    el('dt', {}, 'Account'), el('dd', {}, ext(hashscan.account(agent.hedera), agent.hedera)),
+    el('dt', {}, 'Ledger'), el('dd', {}, ext(hashscan.topic(agent.ledger), `HCS ${agent.ledger}`)),
+    el('dt', {}, 'Seed'), el('dd', {}, !b ? '…' : seeded ? `${usd(b.verdict.seedUsd, 2)} · loss limit ${usd(b.verdict.lossLimitUsd, 3)}` : (b.verdict?.status ?? 'unseeded')),
+  ]
+  if (shutdown) {
+    if (Array.isArray(shutdown.ens) && shutdown.ens.length) {
+      facts.push(el('dt', {}, 'ENS tx'), el('dd', {}, ...shutdown.ens.flatMap((h, i) => (i ? [' · ', ext(sepoliaTx(h), `${short(h)} ↗`)] : [ext(sepoliaTx(h), `${short(h)} ↗`)]))))
+    }
+    if (shutdown.hedera_sweep) facts.push(el('dt', {}, 'Sweep'), el('dd', {}, ext(hederaTxId(shutdown.hedera_sweep), `${shutdown.hedera_sweep} ↗`)))
+    if (shutdown.at) facts.push(el('dt', {}, 'Statement'), el('dd', {}, ext(hashscan.tx(shutdown.at), `parent ledger #${shutdown.sequence} ↗`)))
+  }
+
+  return el(
+    'div',
+    { class: 'test-wrap reveal' },
+    el('div', { class: 'test-head' }, el('span', { class: 'label' }, 'Test agent · Live shutdown proof'), el('span', { class: 'test-note' }, 'Excluded from production fleet totals, solvent count and outside revenue')),
+    el(
+      'article',
+      { class: 'card test-card' },
+      el('div', { class: 'head' }, el('div', {}, el('h3', {}, `${cap(agent.label)} (test)`), ext(ensApp(agent.ens.name), `${agent.ens.name} ↗`, 'ens')), el('span', { class: `pill ${ok ? 'solvent' : 'insolvent'}` }, el('span', { class: `pulse ${ok ? '' : 'down'}` }), agent.ens.status ?? 'unset')),
+      el('p', { class: 'what' }, agent.service.description),
+      el(
+        'div',
+        { class: 'figs' },
+        el('div', {}, el('span', {}, 'Revenue'), el('b', { 'data-n': t?.revenueUsd ?? 0 }, usd(0))),
+        el('div', {}, el('span', {}, 'Costs'), el('b', { 'data-n': t ? -t.costUsd : 0 }, usd(0))),
+        el('div', {}, el('span', {}, 'Net'), el('b', { 'data-n': t?.netUsd ?? 0, class: t && t.netUsd < 0 ? 'neg' : '' }, usd(0))),
+      ),
+      el('dl', { class: 'facts' }, ...facts),
+      el('div', { class: 'endpoint' }, el('code', {}, ok ? `GET ${agent.ens.endpoints?.x402 || agent.service.route.replace(/^GET\s+/i, '')}` : `GET /canary/ping → 410 Gone (cleared on ENS)`), el('span', { class: 'price' }, `${agent.service.priceHbar} ℏ`)),
+    ),
+  )
+}
+
 function countCards() {
   const io = new IntersectionObserver(entries => {
     for (const e of entries) {
@@ -320,6 +366,14 @@ try {
   panel(fleet, books, parent)
   summary(books)
   document.getElementById('cards').replaceChildren(...fleet.agents.map(a => card(a, books[a.label])))
+
+  const testBox = document.getElementById('test-agent')
+  if (testBox && fleet.testAgents?.length) {
+    const testBooks = Object.fromEntries(await Promise.all(fleet.testAgents.map(async a => [a.label, await api(`/api/books/${a.label}`).catch(() => null)])))
+    testBox.hidden = false
+    testBox.replaceChildren(...fleet.testAgents.map(a => testAgentCard(a, testBooks[a.label], parent)))
+  }
+
   spotlight('.card')
   hashrain(books, parent)
 

@@ -88,7 +88,7 @@ flowchart LR
 | Each agent's inference purchases | Hedera mainnet HBAR from Rhizo (primary, 0.065 HBAR cap), with Base mainnet USDC from BlockRun as fallback ($0.003 cap), paid from the agent's own wallet |
 | ENS names, records and permissions | ENSv2 Sepolia |
 | Outside revenue | Shown live on the site as it is; every purchase from our own wallets is booked as intercompany |
-| Shutdown | Hourly reaper (best effort); every verdict is on the parent's ledger |
+| Shutdown | Hourly reaper (best effort); atomic single-tx ENS revoke + status flip + endpoint clear, HTS/HBAR/Base sweep; `canary.institor.eth` (via `scripts/canary.mjs`) is a labelled test agent for live on-chain shutdown outside production totals; every verdict is on the parent's ledger |
 
 ## Limits we state rather than hide
 
@@ -108,7 +108,7 @@ node scripts/books.mjs censor    # rebuild an agent's books from public data
 node scripts/reaper.mjs          # dry run of the solvency check
 ```
 
-None of these needs keys. The operating scripts (`scripts/ens-setup.mjs`, `scripts/fund-*.mjs`, `scripts/buy.mjs`, `scripts/reaper.mjs --execute`) sign and spend; they read keys from a git-ignored `.keys/` directory or `INSTITOR_KEYS`.
+None of these needs keys. The operating scripts (`scripts/ens-setup.mjs`, `scripts/fund-*.mjs`, `scripts/buy.mjs`, `scripts/rhizo-probe.mjs`, `scripts/canary.mjs`, `scripts/reaper.mjs --execute`) sign and spend; `buy.mjs`, `rhizo-probe.mjs`, `canary.mjs`, `ens-records.mjs` and `reaper.mjs` are dry-run by default until given `--send` (or `--execute`). They read keys from a git-ignored `.keys/` directory or `INSTITOR_KEYS`.
 
 ```text
 src/index.mjs          service: x402 paywall, ENS gate, public API

@@ -197,3 +197,40 @@ test('paid request carrying payment-signature skips the ENS status cache and ret
   assert.equal(paid.status, 410)
   assert.equal(settled, false)
 })
+
+test('canary test route enforces the ENS gate (402 while solvent, 410 after shutdown) and stays out of production fleet lists', async () => {
+  let status = 'solvent'
+  const app = createApp({
+    readStatus: async () => status,
+    facilitator: stubFacilitator(),
+    canaryAccount: '0.0.9990001',
+    canaryEvm: '0x1111111111111111111111111111111111111111',
+    canaryLedger: '0.0.9990002',
+    readAgentEns: async (_c, name) => ({ name, status, endpoints: { x402: '', web: '' }, paymentPreference: [], accounts: {} }),
+  })
+
+  const challenge = await app.fetch(new Request('http://localhost/canary/ping'))
+  assert.equal(challenge.status, 402)
+  const reqd = JSON.parse(Buffer.from(challenge.headers.get('payment-required'), 'base64').toString())
+  assert.equal(reqd.accepts[0].amount, '1000000')
+  assert.equal(reqd.accepts[0].payTo, '0.0.9990001')
+
+  const variant = await app.fetch(new Request('http://localhost/CANARY/ping/'))
+  assert.equal(variant.status, 404)
+  assert.equal(variant.headers.get('payment-required'), null)
+
+  status = 'insolvent'
+  const closed = await app.fetch(new Request('http://localhost/canary/ping', { headers: { 'payment-signature': 'e30=' } }))
+  assert.equal(closed.status, 410)
+
+  const fleetRes = await app.fetch(new Request('http://localhost/api/fleet'))
+  const fleetBody = await fleetRes.json()
+  assert.deepEqual(fleetBody.agents.map(a => a.label), ['scout', 'censor'])
+  assert.deepEqual(fleetBody.testAgents.map(a => a.label), ['canary'])
+  assert.equal(fleetBody.testAgents[0].test, true)
+
+  const apiRes = await app.fetch(new Request('http://localhost/api'))
+  const apiBody = await apiRes.json()
+  assert.deepEqual(apiBody.services.map(s => s.id).sort(), ['censor.check', 'scout.read'])
+  assert.equal(apiBody.testServices[0].id, 'canary.ping')
+})

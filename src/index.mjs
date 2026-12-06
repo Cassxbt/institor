@@ -9,7 +9,7 @@ import { normalize } from 'viem/ens'
 import { paymentMiddleware, x402ResourceServer } from '@x402/hono'
 import { HTTPFacilitatorClient } from '@x402/core/server'
 import { ExactHederaScheme } from '@x402/hedera/exact/server'
-import { SEPOLIA_RPC, fleet, fleetEvm } from './config.mjs'
+import { SEPOLIA_RPC, allAgents, fleet, fleetEvm } from './config.mjs'
 import { accounts, mirrorOrNull as get } from './hedera.mjs'
 import { append, ledgerOf, read as readLedger } from './ledger.mjs'
 import { ask } from './inference.mjs'
@@ -45,7 +45,7 @@ const reports = ttlCache(10 * MINUTE, 500)
 const reads = ttlCache(MINUTE / 2, 1)
 const exists = ttlCache(10 * MINUTE, 5000)
 
-const agentOf = s => fleet.agents.find(a => a.key === s.agent)
+const agentOf = s => allAgents().find(a => a.key === s.agent)
 const ensName = agent => `${agent.label}.${fleet.parent.name}`
 
 function record(agent, entry) {
@@ -105,23 +105,23 @@ export const services = {
   },
 }
 
-const routes = Object.fromEntries(
-  Object.entries(services).map(([path, s]) => [
-    `GET ${path}`,
-    {
-      // Upfront: the payment settles before the handler runs, so no work or inference is bought for a
-      // payment that never settles (a replayed or drained payload).
-      accepts: { scheme: 'exact', network: NETWORK, payTo: accounts[s.agent], price: { amount: s.tinybars, asset: '0.0.0' }, extra: { paymentFlow: 'upfront' } },
-      description: s.description,
-      mimeType: 'application/json',
+export const testServices = {
+  '/canary/ping': {
+    id: 'canary.ping',
+    agent: 'canary',
+    test: true,
+    tinybars: '1000000',
+    description: 'Test agent for live solvency shutdown verification: returns a timestamped ping while solvent, and 410 once shut down.',
+    async validate() {},
+    async run() {
+      return { ok: true, agent: `canary.${fleet.parent.name}`, test: true, at: new Date().toISOString() }
     },
-  ]),
-)
+  },
+}
 
 const SPEC = readFileSync(new URL('../docs/SPEC.md', import.meta.url))
 // The function owns every route on Vercel, including the root, so it serves the home page itself.
 const HOME = readFileSync(new URL('../public/index.html', import.meta.url))
-const canonicalServices = new Map(Object.keys(services).map(p => [p.toLowerCase(), p]))
 
 function normalizeServicePath(raw) {
   let decoded = raw
@@ -135,13 +135,34 @@ const LEDGER_TIMEOUT_MS = 8_000
 
 export function createApp({
   readStatus = name => ens.getEnsText({ name: normalize(name), key: 'agent-status' }),
+  readAgentEns = readAgent,
   facilitator = new HTTPFacilitatorClient({ url: FACILITATOR }),
   writeLedger = append,
   ledgerTimeoutMs = LEDGER_TIMEOUT_MS,
   runService = (s, c, agent) => s.run(c, agent),
   readMarket = () => scoutRead(),
   keepAlive = waitUntil,
+  canaryAccount = accounts.canary,
+  canaryEvm = fleetEvm.canary,
+  canaryLedger = ledgerOf('canary'),
 } = {}) {
+  const activeServices = { ...services, ...(canaryAccount ? testServices : {}) }
+  const activeTests = canaryAccount && canaryEvm ? fleet.test : []
+  const payToOf = s => (s.agent === 'canary' ? canaryAccount : accounts[s.agent])
+  const canonicalServices = new Map(Object.keys(activeServices).map(p => [p.toLowerCase(), p]))
+  const routes = Object.fromEntries(
+    Object.entries(activeServices).map(([path, s]) => [
+      `GET ${path}`,
+      {
+        // Upfront: the payment settles before the handler runs, so no work or inference is bought for a
+        // payment that never settles (a replayed or drained payload).
+        accepts: { scheme: 'exact', network: NETWORK, payTo: payToOf(s), price: { amount: s.tinybars, asset: '0.0.0' }, extra: { paymentFlow: 'upfront' } },
+        description: s.description,
+        mimeType: 'application/json',
+      },
+    ]),
+  )
+
   const statusCache = ttlCache(MINUTE, 10)
   // Wait up to ledgerTimeoutMs for the receipt, so the buyer is not held open by slow consensus, and keep
   // the function alive until the write finishes: a write still queued behind another one when the
@@ -168,8 +189,8 @@ export function createApp({
       if (!result.success) return
       // The path comes from the server's own request context, never from the client-echoed resource URL.
       const request = transportContext?.request
-      const service = services[request?.path]
-      if (!service || requirements.payTo !== accounts[service.agent]) {
+      const service = activeServices[request?.path]
+      if (!service || requirements.payTo !== payToOf(service)) {
         console.error('settled payment with no matching service', request?.path, result.transaction)
         return
       }
@@ -192,17 +213,30 @@ export function createApp({
   // Public, read-only data for the site. Nothing here is paid for or signed; everything is cached.
   const json = (c, body) => c.body(JSON.stringify(body, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), 200, { 'content-type': 'application/json', 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' })
   const publicCache = ttlCache(5 * MINUTE, 20)
-  const labels = new Set(fleet.agents.map(a => a.label))
+  const labels = new Set([...fleet.agents, ...activeTests].map(a => a.label))
+  const testLabels = new Set(activeTests.map(a => a.label))
+
+  const describeAgent = async a => {
+    const [path, s] = Object.entries(activeServices).find(([, svc]) => svc.agent === a.key)
+    const hedera = a.key === 'canary' ? canaryAccount : accounts[a.key]
+    const base = a.key === 'canary' ? canaryEvm : fleetEvm[a.key]
+    const ledger = a.key === 'canary' ? canaryLedger : ledgerOf(a.label)
+    return {
+      label: a.label,
+      ...(a.test && { test: true }),
+      hedera,
+      ledger,
+      base,
+      service: { id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, description: s.description },
+      ens: await readAgentEns(ens, ensName(a)),
+    }
+  }
 
   app.get('/api/fleet', async c =>
     json(c, await publicCache('fleet', async () => ({
       parent: { name: fleet.parent.name, hedera: accounts[fleet.parent.key], ledger: ledgerOf('parent'), base: fleetEvm.parent },
-      agents: await Promise.all(
-        fleet.agents.map(async a => {
-          const [path, s] = Object.entries(services).find(([, s]) => s.agent === a.key)
-          return { label: a.label, hedera: accounts[a.key], ledger: ledgerOf(a.label), base: fleetEvm[a.key], service: { id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, description: s.description }, ens: await readAgent(ens, ensName(a)) }
-        }),
-      ),
+      agents: await Promise.all(fleet.agents.map(describeAgent)),
+      testAgents: await Promise.all(activeTests.map(describeAgent)),
       at: new Date().toISOString(),
     }))),
   )
@@ -212,7 +246,7 @@ export function createApp({
     if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
     return json(c, await publicCache(`books:${label}`, async () => {
       const books = await booksOf(label)
-      return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
+      return { ...books, ...(testLabels.has(label) && { test: true }), verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
     }))
   })
 
@@ -234,12 +268,15 @@ export function createApp({
   app.get('/', c => c.body(HOME, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' }))
   app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
 
-  app.get('/api', c =>
-    json(c, {
+  app.get('/api', c => {
+    const formatService = ([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: payToOf(s), ens: ensName(agentOf(s)), description: s.description })
+    const testList = canaryAccount ? Object.entries(testServices).map(formatService) : []
+    return json(c, {
       fleet: fleet.parent.name,
-      services: Object.entries(services).map(([path, s]) => ({ id: s.id, route: `GET ${path}`, priceHbar: Number(s.tinybars) / 1e8, payTo: accounts[s.agent], ens: ensName(agentOf(s)), description: s.description })),
-    }),
-  )
+      services: Object.entries(services).map(formatService),
+      ...(testList.length && { testServices: testList }),
+    })
+  })
 
   // Reject path variants that @x402/core normalises (trailing slash, doubled slash, different case)
   // before the ENS gate or paywall can ever run, so no buyer is challenged for a route that 404s.
@@ -252,7 +289,7 @@ export function createApp({
 
   // Before the paywall, so nobody pays for a request that can only fail. ENS is the switch: an agent the
   // parent has marked insolvent does not sell, and if ENS cannot be read the service fails closed.
-  for (const [path, s] of Object.entries(services)) {
+  for (const [path, s] of Object.entries(activeServices)) {
     app.use(path, async (c, next) => {
       const name = ensName(agentOf(s))
       const paying = Boolean(c.req.header('payment-signature') || c.req.header('x-payment'))
@@ -269,7 +306,7 @@ export function createApp({
     app.use(path, paymentMiddleware({ [`GET ${path}`]: routes[`GET ${path}`] }, resourceServer))
   }
 
-  for (const [path, s] of Object.entries(services))
+  for (const [path, s] of Object.entries(activeServices))
     app.get(path, async c => {
       const settled = c.get('settlement')
       const agent = agentOf(settled?.service ?? s)

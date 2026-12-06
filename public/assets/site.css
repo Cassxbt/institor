@@ -216,6 +216,12 @@ h2.title em { font-weight: 400; }
 .endpoint code { overflow-wrap: anywhere; }
 .endpoint .price { color: var(--ink); white-space: nowrap; }
 
+/* Labelled test agent card, separated from the production fleet. */
+.test-section { margin-top: 40px; }
+.test-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+.test-note { font: 12.5px var(--mono); color: var(--ink-3); }
+.test-card { border-style: dashed; border-color: var(--line-2); }
+
 /* Books */
 .tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--line); }
 .tabs button { all: unset; cursor: pointer; padding: 7px 14px; border-radius: 7px; font: 500 14px var(--sans); color: var(--ink-3); transition: color 0.2s, background 0.3s var(--out); }

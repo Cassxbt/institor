@@ -12,6 +12,10 @@ First written on 2026-12-05 at 05:39 ET, before the first sale (05:44 ET, a purc
 
 Each agent uses one secp256k1 key on Hedera (as its ECDSA alias account) and on Base. The addresses are pinned in `src/config.mjs`, so the verifier runs from a clone with no keys.
 
+### Test agents
+
+A labelled test agent (`canary.institor.eth`, declared under `fleet.test` in `src/config.mjs` with its public ids in `deployments/canary.json` once created) exists to exercise real on-chain insolvency and shutdown without touching production totals. Test agents follow the same ENS, ledger, books and reaper rules as production agents (and are part of the fleet, so transfers with them are intercompany), but are excluded from production fleet totals, solvent counts and outside revenue on the site and API.
+
 ## Scope of an agent's books
 
 An agent's books cover exactly the accounts its ENS name lists as owned accounts (ENSIP-28) whose consent proofs verify, on Hedera (chain 295) and Base (chain 8453). Anything outside that list is a counterparty.
@@ -55,8 +59,8 @@ HBAR amounts convert to USD at the Hedera network exchange rate in force at each
 
 - **Seed capital** is, on each chain, every transfer from the parent that arrived before the agent first spent anything on that chain, each valued when it arrived. Both agents were seeded with 15 HBAR on Hedera (scout in two parts: 0.1 HBAR at creation, then 14.9) and 0.9 USDC on Base, about $1.58 each.
 - **Loss limit: 10% of seed capital.** An agent whose net income falls below minus the loss limit is insolvent. An agent whose net income exceeds plus 10% of its seed capital may seed a new agent from its own retained earnings, never from a top-up by the parent.
-- **The reaper** (`scripts/reaper.mjs`) recomputes every agent's books from public data. Run with `--execute`, it posts a `verdict` to the parent's ledger for each agent not already shut down. For an insolvent agent it then: revokes the agent's `agent-status` role on its resolver, sets `agent-status` to `insolvent` and clears its endpoints, sweeps its HBAR and Base USDC to the parent, and posts a `shutdown` statement. Revocation comes first, so the agent cannot overwrite its own status. A shutdown counts as done only once its statement is posted, so an interrupted one resumes on the next run; anything that reaches a shut-down agent later is swept and recorded as a `sweep`.
-- **The service obeys ENS.** Before taking a payment, the seller reads the agent's `agent-status` (cached for a minute). Anything but `solvent` refuses the sale; if ENS cannot be read, it refuses too.
+- **The reaper** (`scripts/reaper.mjs`) recomputes every production and active test agent's books from public data. Run with `--execute` (or `--send`), it posts a `verdict` to the parent's ledger for each agent not already shut down. For an insolvent agent it then: sends one atomic `multicall` on the agent's ENSv2 `PermissionedResolver` that revokes the agent's `agent-status` role, sets `agent-status` to `insolvent`, and clears any non-empty endpoints; sweeps its HTS tokens and HBAR on Hedera and any Base USDC (when the agent has a Base scope) to the parent; and posts a `shutdown` statement. Revocation happens in the same transaction before the status flip, so the agent cannot restore itself. If any sweep step fails partway through, progress is recorded as a partial `sweep` entry so a rerun resumes without repeating completed steps. A shutdown counts as done only once its `shutdown` statement is posted; anything that reaches a shut-down agent later is swept and recorded as a `sweep`.
+- **The service obeys ENS.** Before taking a payment, the seller reads the agent's `agent-status` (cached for a minute on unpaid discovery probes, and read fresh from ENS whenever a request carries a payment signature). Anything but `solvent` refuses the sale; if ENS cannot be read, it refuses too.
 
 ## Ledger entries
 
@@ -91,7 +95,7 @@ What the code enforces today, and what is still being built. This section change
 | Revenue, intercompany, unverified, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
 | Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned roots only |
 | Cost entries matched to Hedera and Base payments | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
-| Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`); shutdown simulated against the live resolvers, not yet triggered |
-| Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`) |
+| Loss limit, verdicts and atomic shutdown | Built (`scripts/reaper.mjs`): single-tx ENS multicall + HTS/HBAR/Base sweep; `scripts/canary.mjs` creates a labelled test agent (`canary.institor.eth`) for live on-chain shutdown outside production totals |
+| Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`), with fresh ENS check on requests carrying a payment signature |
 | Scheduled reaper runs | Built (hourly GitHub Actions, best effort) |
 | Spawn from retained earnings | Not built yet |

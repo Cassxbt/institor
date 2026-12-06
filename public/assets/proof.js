@@ -50,6 +50,16 @@ async function runAll() {
         if (snapshot) cachedRuns.set(a.label, { claim, snapshot })
       }),
     )
+    if (fleet.testAgents?.length) {
+      await Promise.all(
+        fleet.testAgents.map(async a => {
+          const list = el('ol', { class: 'checks' })
+          container.append(el('div', { class: 'group' }, el('div', { class: 'group-head' }, el('h4', {}, `${a.ens.name} · test agent`), el('span', {}, `Excluded from fleet totals · Hedera ${a.hedera}`)), list))
+          const claim = await api(`/api/books/${a.label}`)
+          await verifyAgent(a.label, claim, a.ledger, renderer(list))
+        }),
+      )
+    }
     const spec = document.getElementById('spec')
     spec.replaceChildren()
     await verifySpec(fleet.parent.ledger, renderer(spec))
