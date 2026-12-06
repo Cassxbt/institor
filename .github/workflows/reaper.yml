@@ -1,0 +1,28 @@
+name: reaper
+
+# Recomputes every agent's books from public data, posts verdicts to the parent's ledger and shuts
+# down any agent past its loss limit (docs/SPEC.md). Minute 17 avoids GitHub's top-of-hour queue.
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: reaper
+  cancel-in-progress: false
+
+jobs:
+  reap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: node scripts/reaper.mjs --execute
+        env:
+          INSTITOR_KEYS: ${{ secrets.INSTITOR_KEYS }}
