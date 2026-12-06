@@ -63,20 +63,22 @@ HBAR amounts convert to USD at the Hedera network exchange rate in force at each
 One JSON object per HCS message. An agent's ledger is written only by the agent's key; the parent's only by the parent's.
 
 ```
-agent  {"v":1,"type":"sale","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>"}
+agent  {"v":1,"type":"sale","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>","result":"<sha256 of response body>"}
+agent  {"v":1,"type":"failed","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>","reason":"<error message>"}
 agent  {"v":1,"type":"cost","what":"inference","chain":"eip155:8453","tx":"<tx hash>","asset":"usdc","amount":"<atomic>","vendor":"blockrun.ai"}
 parent {"v":1,"type":"spec","file":"docs/SPEC.md","sha256":"...","commit":"..."}
 parent {"v":1,"type":"verdict","agent":"censor.institor.eth","status":"solvent","net_usd":"...","loss_limit_usd":"...","headroom_usd":"..."}
 parent {"v":1,"type":"shutdown","agent":"...","net_usd":"...","loss_limit_usd":"...","ens":["<tx>"],"hedera_sweep":"<tx id>","base_sweep":"<tx hash>"}
 ```
 
-Payments settle before the service runs (x402 `upfront`), so an agent never spends on a request whose payment does not settle. A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. A malformed entry is listed by the verifier and otherwise ignored.
+Payments settle before the service runs (x402 `upfront`), so an agent never spends on a request whose payment does not settle. Payment does not prove delivery: the `sale` entry is written and awaited (bounded) only after the service delivers a response, carrying `result` (the SHA-256 of the response body). If the service throws after settlement, a `failed` entry (same `tx`, `payer`, `amount` and `reason`) is written so the books record money owed back, and the endpoint returns HTTP 502 with the settlement transaction id. A sale settled on Base carries `"chain":"eip155:8453"` and a transaction hash. Duplicate or incomplete sale entries, and any malformed entry, are listed by the verifier and otherwise ignored.
 
 ## Known limits
 
 - The trace reads each account's funding window, two hops deep. A sockpuppet funded through an exchange, through a chain of fresh accounts longer than that, or topped up by the builder only after it started transacting, is not caught. The trace makes self-dealing costlier and visible; it does not make it impossible.
 - Two cooperating parties can produce the same records (ENSIP-28 says so too). The rules exclude the fleet's own money, not collusion with strangers.
 - Price risk on HBAR held as float is not booked as a cost or gain.
+- **Not supported:** asset conversions and swaps are not accounted for; the fleet does not trade.
 
 ## Status
 
@@ -90,5 +92,5 @@ What the code enforces today, and what is still being built. This section change
 | Cost entries matched to Base payments | Enforced |
 | Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`); shutdown simulated against the live resolvers, not yet triggered |
 | Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`) |
-| Scheduled reaper runs | Not built yet |
+| Scheduled reaper runs | Built (hourly GitHub Actions, best effort) |
 | Spawn from retained earnings | Not built yet |
