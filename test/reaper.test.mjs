@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeFunctionData } from 'viem'
-import { runReaper } from '../scripts/reaper.mjs'
+import { runReaper, sweepHederaAccount } from '../scripts/reaper.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 
 const PARENT_HEDERA = '0.0.10977549'
@@ -161,4 +161,109 @@ test('reaper workflow restricts permissions, pins actions to commit SHAs, and sk
   assert.ok(uses.length >= 2, 'expected at least two GitHub Actions uses lines')
   for (const ref of uses) assert.match(ref, /^[^@]+@[0-9a-f]{40}$/, `action not pinned to full commit SHA: ${ref}`)
   assert.match(yml, /\bnpm ci --ignore-scripts\b/)
+})
+
+test('sweepHederaAccount reads Mirror Node balances, skips opening a client when drained, and reserves HTS fees', async () => {
+  let clientOpened = 0
+  const emptyRes = await sweepHederaAccount(
+    { key: 'canary', label: 'canary' },
+    () => {},
+    {
+      accountId: '0.0.9990001',
+      parentAccountId: PARENT_HEDERA,
+      mirrorGet: async path => (path.includes('/tokens') ? { tokens: [] } : { balance: { balance: 1_000_000 } }),
+      openClient: () => {
+        clientOpened++
+        return { close() {} }
+      },
+    },
+  )
+  assert.deepEqual(emptyRes, {})
+  assert.equal(clientOpened, 0)
+
+  let sweptHbar = 0n
+  const sweptTokens = []
+  const fullRes = await sweepHederaAccount(
+    { key: 'canary', label: 'canary' },
+    () => {},
+    {
+      accountId: '0.0.9990001',
+      parentAccountId: PARENT_HEDERA,
+      mirrorGet: async path => {
+        if (path.includes('/tokens')) return { tokens: [{ token_id: '0.0.456858', balance: 5000 }, { token_id: '0.0.111111', balance: 0 }] }
+        return { balance: { balance: 20_000_000 } }
+      },
+      openClient: () => {
+        clientOpened++
+        return { close() {} }
+      },
+      sendTokenTransfer: async (_c, tokenId, balance) => {
+        sweptTokens.push({ tokenId, balance })
+        return '0.0.9990001@1796523000.000000001'
+      },
+      sendHbarTransfer: async (_c, amount) => {
+        sweptHbar = amount
+        return '0.0.9990001@1796523001.000000001'
+      },
+    },
+  )
+  assert.equal(clientOpened, 1)
+  assert.deepEqual(sweptTokens, [{ tokenId: '0.0.456858', balance: 5000n }])
+  // 20_000_000 - 1_000_000 (base reserve) - 3_000_000 (1 HTS transfer fee reserve) = 16_000_000
+  assert.equal(sweptHbar, 16_000_000n)
+  assert.equal(fullRes.hederaSweep, '0.0.9990001@1796523001.000000001')
+  assert.equal(fullRes.tokenSweeps.length, 1)
+})
+
+test('rerun after Hedera sweep failure preserves ENS multicall tx and partial HTS sweeps', async () => {
+  const ens = fakeEns()
+  const parentEntries = []
+  let hederaAttempt = 0
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const insolventBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+
+  const runOnce = () => runReaper({
+    execute: true,
+    agents: [agent],
+    parentHedera: PARENT_HEDERA,
+    parentEvm: PARENT_EVM,
+    evmOf: () => CANARY_EVM,
+    booksOf: async () => insolventBooks,
+    readParentLedger: async () => [...parentEntries],
+    appendParent: async entry => (parentEntries.push(entry), entry),
+    ens,
+    sweepHedera: async () => {
+      hederaAttempt++
+      if (hederaAttempt === 1) {
+        const err = new Error('transient mirror timeout')
+        err.partialHedera = { tokenSweeps: [{ token: '0.0.456858', amount: '5000', tx: '0.0.9990001@1796523000.000000001' }] }
+        throw err
+      }
+      return { hederaSweep: '0.0.9990001@1796523002.000000001' }
+    },
+    sweepBase: async () => ({}),
+    log: () => {},
+    error: () => {},
+  })
+
+  const first = await runOnce()
+  assert.equal(first.errors.length, 1)
+  assert.equal(ens.multicalls.length, 1)
+  assert.equal(parentEntries.some(e => e.type === 'sweep' && e.partial), true)
+
+  const second = await runOnce()
+  assert.equal(second.errors.length, 0)
+  assert.equal(ens.multicalls.length, 1)
+  const shutdown = parentEntries.find(e => e.type === 'shutdown')
+  assert.ok(shutdown)
+  assert.deepEqual(shutdown.ens, ['0xens1'])
+  assert.equal(shutdown.hedera_sweep, '0.0.9990001@1796523002.000000001')
+  assert.deepEqual(shutdown.token_sweeps, [{ token: '0.0.456858', amount: '5000', tx: '0.0.9990001@1796523000.000000001' }])
 })

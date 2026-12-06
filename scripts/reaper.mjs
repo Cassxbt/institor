@@ -8,9 +8,9 @@ import { pathToFileURL } from 'node:url'
 import { createPublicClient, createWalletClient, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
 import { sepolia } from 'viem/chains'
 import { normalize } from 'viem/ens'
-import { AccountBalanceQuery, Hbar, TransferTransaction } from '@hashgraph/sdk'
+import { Hbar, TransferTransaction } from '@hashgraph/sdk'
 import { SEPOLIA_RPC, account, activeTestAgents, fleet, fleetEvm } from '../src/config.mjs'
-import { accounts, client as hederaClient } from '../src/hedera.mjs'
+import { accounts, client as hederaClient, mirror } from '../src/hedera.mjs'
 import { append, read } from '../src/ledger.mjs'
 import { booksOf as defaultBooksOf } from '../src/books/fetch.mjs'
 import { evaluate } from '../src/solvency.mjs'
@@ -20,8 +20,10 @@ import { transferUsdc, usdcBalance } from '../src/base-transfer.mjs'
 
 const parentLedger = { key: fleet.parent.key, label: 'parent' }
 const ENDPOINT_KEYS = ['agent-endpoint[x402]', 'agent-endpoint[web]']
-const HEDERA_FEE_RESERVE = new Hbar(0.01)
+const HBAR_FEE_RESERVE = 1_000_000n
+const HTS_SWEEP_FEE_RESERVE = 3_000_000n
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
+const dedupeTokenSweeps = list => [...new Map(list.map(t => [t.tx, t])).values()]
 
 function defaultEns() {
   const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
@@ -40,37 +42,79 @@ function defaultEns() {
   }
 }
 
-async function defaultSweepHedera(agent, log = console.log) {
+// Reads balances via Mirror Node (AccountBalanceQuery returns BUSY on consensus v0.77+ and omits HTS tokens)
+// and only opens a signing client if funds remain to sweep, so CI runs without test-agent keys stay green.
+export async function sweepHederaAccount(
+  agent,
+  log = console.log,
+  {
+    mirrorGet = mirror,
+    accountId = accounts[agent.key],
+    parentAccountId = accounts[fleet.parent.key],
+    openClient = () => hederaClient(agent.key),
+    sendTokenTransfer,
+    sendHbarTransfer,
+  } = {},
+) {
+  if (!accountId) return {}
+  const acct = await mirrorGet(`/accounts/${accountId}?transactions=false`)
+  if (!acct?.balance) return {}
+  const hbarTinybars = BigInt(acct.balance.balance ?? 0)
+
+  const tokens = []
+  let path = `/accounts/${accountId}/tokens?limit=100`
+  while (path) {
+    const page = await mirrorGet(path)
+    for (const t of page?.tokens ?? []) {
+      const bal = BigInt(t.balance ?? 0)
+      if (bal > 0n) tokens.push({ tokenId: t.token_id, balance: bal })
+    }
+    path = page?.links?.next?.replace('/api/v1', '') ?? null
+  }
+
+  if (!tokens.length && hbarTinybars <= HBAR_FEE_RESERVE) return {}
+
   const record = {}
-  const c = hederaClient(agent.key)
+  const c = openClient()
   try {
-    const { hbars, tokens } = await new AccountBalanceQuery().setAccountId(accounts[agent.key]).execute(c)
     const tokenSweeps = []
-    if (tokens) {
-      for (const [tokenId, balance] of tokens) {
-        if (!balance || !balance.greaterThan(0)) continue
-        try {
-          const tx = await new TransferTransaction()
-            .addTokenTransfer(tokenId, accounts[agent.key], balance.negate())
-            .addTokenTransfer(tokenId, accounts[fleet.parent.key], balance)
-            .execute(c)
-          await tx.getReceipt(c)
-          tokenSweeps.push({ token: tokenId.toString(), amount: balance.toString(), tx: tx.transactionId.toString() })
-        } catch (e) {
-          log(`  HTS sweep skipped for ${tokenId}: ${e.message}`)
-        }
+    for (const { tokenId, balance } of tokens) {
+      try {
+        const txId = sendTokenTransfer
+          ? await sendTokenTransfer(c, tokenId, balance)
+          : await (async () => {
+              const tx = await new TransferTransaction()
+                .addTokenTransfer(tokenId, accountId, -balance)
+                .addTokenTransfer(tokenId, parentAccountId, balance)
+                .execute(c)
+              await tx.getReceipt(c)
+              return tx.transactionId.toString()
+            })()
+        tokenSweeps.push({ token: tokenId, amount: balance.toString(), tx: txId })
+      } catch (e) {
+        log(`  HTS sweep skipped for ${tokenId}: ${e.message}`)
       }
     }
     if (tokenSweeps.length) record.tokenSweeps = tokenSweeps
 
-    const amount = hbars.toTinybars().subtract(HEDERA_FEE_RESERVE.toTinybars())
-    if (amount.greaterThan(0)) {
-      const tx = await new TransferTransaction()
-        .addHbarTransfer(accounts[agent.key], Hbar.fromTinybars(amount.negate()))
-        .addHbarTransfer(accounts[fleet.parent.key], Hbar.fromTinybars(amount))
-        .execute(c)
-      await tx.getReceipt(c)
-      record.hederaSweep = tx.transactionId.toString()
+    const reserve = HBAR_FEE_RESERVE + BigInt(tokenSweeps.length) * HTS_SWEEP_FEE_RESERVE
+    const amount = hbarTinybars - reserve
+    if (amount > 0n) {
+      try {
+        record.hederaSweep = sendHbarTransfer
+          ? await sendHbarTransfer(c, amount)
+          : await (async () => {
+              const tx = await new TransferTransaction()
+                .addHbarTransfer(accountId, Hbar.fromTinybars((-amount).toString()))
+                .addHbarTransfer(parentAccountId, Hbar.fromTinybars(amount.toString()))
+                .execute(c)
+              await tx.getReceipt(c)
+              return tx.transactionId.toString()
+            })()
+      } catch (e) {
+        e.partialHedera = record
+        throw e
+      }
     }
   } finally {
     c.close()
@@ -98,7 +142,7 @@ function priorProgress(parentEntries, name) {
   return { ens, hederaSweep, tokenSweeps, baseSweep }
 }
 
-async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf }) {
+async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf, log }) {
   const name = `${agent.label}.${fleet.parent.name}`
   const agentEvm = evmOf(agent)
   const resolver = await ens.getResolver(name)
@@ -120,11 +164,29 @@ async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHede
 
   let ensTx = null
   if (calls.length) ensTx = await ens.sendMulticall(resolver, calls)
-
-  const hedera = await sweepHedera(agent)
   const allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
+
+  let hedera
+  try {
+    hedera = await sweepHedera(agent, log)
+  } catch (e) {
+    // Persist ENS multicall and any completed HTS sweeps before failing so retries never drop them.
+    const partialTokens = dedupeTokenSweeps([...prior.tokenSweeps, ...(e.partialHedera?.tokenSweeps ?? [])])
+    if (ensTx || e.partialHedera?.tokenSweeps?.length) {
+      await appendParent({
+        type: 'sweep',
+        agent: name,
+        partial: true,
+        ens: allEns,
+        hedera_sweep: prior.hederaSweep ?? null,
+        ...(partialTokens.length && { token_sweeps: partialTokens }),
+      })
+    }
+    throw e
+  }
+
   const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? null
-  const tokenSweeps = [...prior.tokenSweeps, ...(hedera.tokenSweeps ?? [])]
+  const tokenSweeps = dedupeTokenSweeps([...prior.tokenSweeps, ...(hedera.tokenSweeps ?? [])])
 
   let base = {}
   if (hasBase) {
@@ -171,7 +233,7 @@ export async function runReaper({
   readParentLedger = () => read('parent'),
   appendParent = entry => append(parentLedger, entry),
   ens = defaultEns(),
-  sweepHedera = defaultSweepHedera,
+  sweepHedera = sweepHederaAccount,
   sweepBase = defaultSweepBase,
   log = console.log,
   error = console.error,
@@ -202,7 +264,7 @@ export async function runReaper({
       if (verdict.status !== 'insolvent' && status !== 'insolvent') continue
 
       if (!finished.has(name)) {
-        const stmt = await shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf })
+        const stmt = await shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf, log })
         log(`${name}: shut down`, stmt)
       } else {
         const hedera = await sweepHedera(agent, log)
