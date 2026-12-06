@@ -93,7 +93,7 @@ for (const agent of fleet.agents) {
   const name = `${agent.label}.${fleet.parent.name}`
   try {
     const books = await booksOf(agent.label)
-    const verdict = evaluate(books, accounts[fleet.parent.key], books.scope.hedera[0], fleetEvm.parent)
+    const verdict = evaluate(books, accounts[fleet.parent.key], fleetEvm.parent)
     const status = await sepoliaClient.getEnsText({ name, key: 'agent-status' })
     console.log(`${name}: ${verdict.status} (net ${usd(verdict.netUsd)}, limit ${usd(verdict.lossLimitUsd)}, headroom ${usd(verdict.headroomUsd)}); ENS status ${status}`)
     if (!execute || verdict.status === 'unseeded') continue

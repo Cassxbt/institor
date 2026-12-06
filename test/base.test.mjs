@@ -22,7 +22,7 @@ test('censor on Base: capital from the parent is intercompany, the BlockRun paym
 test('a Base sale counts as revenue only with a matching ledger entry from an unrelated payer, once', () => {
   const buyer = '0x1111111111111111111111111111111111111111'
   const sale = { tx: '0xaa', time: '3', from: buyer, to: CENSOR, value: 20000n }
-  const entry = { type: 'sale', chain: 'eip155:8453', tx: '0xAA', payer: buyer }
+  const entry = { type: 'sale', chain: 'eip155:8453', tx: '0xAA', payer: buyer, amount: '20000' }
   assert.equal(baseRows({ address: CENSOR, transfers: [sale], ledger: [entry], isRelated })[0].kind, 'revenue')
   assert.equal(baseRows({ address: CENSOR, transfers: [sale], ledger: [], isRelated })[0].kind, 'unmatched')
   const fromBuilder = { ...sale, from: '0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9' }

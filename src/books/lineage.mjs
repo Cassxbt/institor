@@ -147,7 +147,8 @@ export function createLineage(get) {
       const fresh = []
       for (const [i, node] of frontier.entries()) {
         const f = fundings[i]
-        if (node === id && !f.complete) unverifiable = true
+        // An unreadable funding window anywhere on the path leaves the answer open, not independent.
+        if (!f.complete) unverifiable = true
         const hit = f.all.find(a => roots.has(a))
         if (hit) return found(node, hit)
         for (const funder of f.ranked) if (!parent.has(funder)) parent.set(funder, node), fresh.push(funder)

@@ -17,6 +17,9 @@ export function normalizeTxId(id) {
 
 const payerOf = tx => tx.transaction_id.split('-')[0]
 
+// A sale entry names its asset as x402 does: '0.0.0' for HBAR, the token id otherwise.
+const assetOfSale = sale => (sale.asset === '0.0.0' ? 'HBAR' : sale.asset)
+
 function movements(entries, agent, payer, fee) {
   let mine = 0n
   const others = new Map()
@@ -101,7 +104,8 @@ export function buildBooks({ agent, txs, ledger, isRelated, isUnverified = () =>
         if (amount > 0n) {
           const key = normalizeTxId(tx.transaction_id)
           const sale = sales.get(key)
-          const matched = !isRelated(counterparty) && sale?.payer === counterparty
+          // The receipt must name this payer, this asset and exactly this amount (x402 exact scheme).
+          const matched = !isRelated(counterparty) && sale?.payer === counterparty && assetOfSale(sale) === leg.asset && String(sale.amount) === String(amount)
           if (matched) sales.delete(key)
           const kind = isRelated(counterparty) ? 'intercompany' : matched ? (isUnverified(counterparty) ? 'unverified' : 'revenue') : 'unmatched'
           row(kind, counterparty, leg.asset, amount, leg.usd(amount), note)

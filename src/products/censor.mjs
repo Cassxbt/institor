@@ -33,26 +33,26 @@ export async function check(account, { get, lineage, window = 100 }) {
 
   const out = ranked.map((p, i) => {
     const t = traced[i]
-    const verdict = !t ? 'not traced' : t.related ? (t.via === account ? 'self' : 'related') : t.unverifiable ? 'unverified' : 'external'
+    const verdict = !t ? 'not traced' : t.related ? (t.via === account ? 'self' : 'related') : t.unverifiable ? 'unverified' : 'no funding link found'
     const dust = p.payments === 0
     return { payer: p.payer, verdict, dust, payments: p.payments, dustPayments: p.dustPayments, usd: round(p.usd), assets: [...p.assets], via: t?.via, path: t?.path, hubsSkipped: t?.hubs }
   })
 
   const usd = pred => round(out.filter(pred).reduce((a, p) => a + p.usd, 0))
   const total = usd(() => true)
-  const external = usd(p => p.verdict === 'external' && !p.dust)
+  const unlinked = usd(p => p.verdict === 'no funding link found' && !p.dust)
   return {
     account,
     window: { transactions: transactions.length, from: transactions.at(-1)?.consensus_timestamp ?? null, to: transactions[0]?.consensus_timestamp ?? null },
     roots: [...roots],
     inboundUsd: total,
-    externalUsd: external,
+    unlinkedUsd: unlinked,
     relatedUsd: usd(p => p.verdict === 'self' || p.verdict === 'related'),
     notTracedUsd: usd(p => p.verdict === 'not traced'),
     unverifiedUsd: usd(p => p.verdict === 'unverified'),
-    externalShare: total ? round(external / total) : null,
+    unlinkedShare: total ? round(unlinked / total) : null,
     payers: out,
-    method: `Hedera mirror node only. Roots are the account, its creator and its first funder, unless they are hubs. Each of the top ${MAX_TRACED} payers is traced through the accounts that funded it before it first acted, two hops deep; hubs (25+ accounts created or 10+ accounts paid) are not walked through, and a payer whose funding cannot be read is unverified. Dust under 1000 tinybars is flagged and excluded from the external total.`,
+    method: `Hedera mirror node only. Roots are the account, its creator and its first funder, unless they are hubs. Each of the top ${MAX_TRACED} payers is traced through the accounts that funded it before it first acted, two hops deep; hubs (25+ accounts created or 10+ accounts paid) are not walked through, and a payer whose funding cannot be read is unverified. Dust under 1000 tinybars is flagged and excluded from the unlinked total. It reads only the latest ${window} transactions, values them at today's exchange rate, and shows who funded each payer: it cannot tell a sale from a gift, a refund or a loan, and no funding link found is not proof of independence.`,
   }
 }
 

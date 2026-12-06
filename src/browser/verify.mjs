@@ -51,7 +51,7 @@ async function ledgerOf(topic) {
 }
 
 const close = (a, b) => Math.abs(a - b) < 1e-9
-const usd = x => `$${x.toFixed(6)}`
+const usd = x => `${x < 0 ? "−" : ""}$${Math.abs(x).toFixed(6)}`
 
 // onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
 export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
@@ -139,7 +139,7 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
   })
 
   await check('solvency', 'Solvency verdict under the loss limit', async () => {
-    const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, scope.hedera[0], fleetEvm.parent)
+    const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
     const same = v.status === claim.verdict.status
     return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.` }
   })

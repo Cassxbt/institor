@@ -82,7 +82,7 @@ export const services = {
       return reports(account, async () => {
         const report = await check(account, { get, lineage })
         const top = report.payers.slice(0, 8).map(p => `${p.payer} ${p.verdict}${p.dust ? ' (dust)' : ''} $${p.usd}`).join('; ')
-        const verdict = await note(agent, `You audit an AI agent's revenue. Hedera account ${account}: inbound $${report.inboundUsd}, external $${report.externalUsd}, related or self $${report.relatedUsd}, unverified $${report.unverifiedUsd}. Payers: ${top || 'none'}. In two plain sentences, say how much of this income is arm's-length and what a judge should conclude. Do not invent facts.`)
+        const verdict = await note(agent, `You summarise a funding-link check of Hedera account ${account} over its latest ${report.window.transactions} transactions: inbound $${report.inboundUsd}; from payers with no funding link to the account found $${report.unlinkedUsd}; from the account itself or its funders $${report.relatedUsd}; unverified $${report.unverifiedUsd}. Payers: ${top || 'none'}. In two plain sentences, say what the funding links show and what the check cannot show (it cannot tell a sale from a gift, and no link found is not proof of independence). Do not call any payment earned revenue. Do not invent facts.`)
         return { generatedAt: new Date().toISOString(), ...report, verdict }
       })
     },
@@ -167,7 +167,7 @@ app.get('/api/books/:label', async c => {
   if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
   return json(c, await publicCache(`books:${label}`, async () => {
     const books = await booksOf(label)
-    return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], books.scope.hedera[0], fleetEvm.parent), at: new Date().toISOString() }
+    return { ...books, verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
   }))
 })
 

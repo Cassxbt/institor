@@ -50,7 +50,7 @@ export function baseRows({ address, transfers, ledger, isRelated }) {
     else if (!inbound) kind = 'cost'
     else {
       const sale = sales.get(t.tx.toLowerCase())
-      kind = sale && sale.payer?.toLowerCase() === counterparty ? 'revenue' : 'unmatched'
+      kind = sale && sale.payer?.toLowerCase() === counterparty && String(sale.amount) === String(t.value) ? 'revenue' : 'unmatched'
       if (kind === 'revenue') sales.delete(t.tx.toLowerCase())
     }
     const cost = kind === 'cost' ? costs.get(t.tx.toLowerCase()) : undefined

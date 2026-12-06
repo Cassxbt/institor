@@ -1,6 +1,6 @@
 // Scout's product: does Hedera's main HBAR/USDC pool agree with the Chainlink HBAR/USD feed, and is the
-// feed fresh? Both are read on-chain through Hedera's JSON-RPC relay at the latest block; the block number
-// is recorded at read time so the reading can be checked against history.
+// feed fresh? Both are read on-chain through Hedera's JSON-RPC relay, every read pinned to one block, so
+// the reading can be repeated against that block. A divergence is a disagreement, not proof either is wrong.
 import { createPublicClient, http, parseAbi } from 'viem'
 
 export const HEDERA_RPC = process.env.HEDERA_RPC ?? 'https://mainnet.hashio.io/api'
@@ -31,11 +31,11 @@ export function assess({ poolUsd, oracle, now }) {
 }
 
 export async function read(client = createPublicClient({ transport: http(HEDERA_RPC) })) {
-  const [[sqrtPriceX96, tick], [roundId, answer, , updatedAt], decimals, block] = await Promise.all([
-    client.readContract({ address: POOL.address, abi: poolAbi, functionName: 'slot0' }),
-    client.readContract({ address: ORACLE.proxy, abi: feedAbi, functionName: 'latestRoundData' }),
-    client.readContract({ address: ORACLE.proxy, abi: feedAbi, functionName: 'decimals' }),
-    client.getBlockNumber(),
+  const block = await client.getBlockNumber()
+  const [[sqrtPriceX96, tick], [roundId, answer, , updatedAt], decimals] = await Promise.all([
+    client.readContract({ address: POOL.address, abi: poolAbi, functionName: 'slot0', blockNumber: block }),
+    client.readContract({ address: ORACLE.proxy, abi: feedAbi, functionName: 'latestRoundData', blockNumber: block }),
+    client.readContract({ address: ORACLE.proxy, abi: feedAbi, functionName: 'decimals', blockNumber: block }),
   ])
   const poolUsd = poolPriceUsd(sqrtPriceX96, POOL.decimals0, POOL.decimals1)
   const oracle = { answer: Number(answer) / 10 ** decimals, updatedAt: Number(updatedAt), heartbeat: ORACLE.heartbeat }
