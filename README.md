@@ -85,7 +85,7 @@ flowchart LR
 | Piece | Status |
 |---|---|
 | Agent accounts, x402 payments, HCS ledgers | Hedera mainnet |
-| Each agent's inference purchases | Base mainnet USDC, from the agent's own wallet |
+| Each agent's inference purchases | Hedera mainnet HBAR from Rhizo (primary, 0.065 HBAR cap), with Base mainnet USDC from BlockRun as fallback ($0.003 cap), paid from the agent's own wallet |
 | ENS names, records and permissions | ENSv2 Sepolia |
 | Outside revenue | Shown live on the site as it is; every purchase from our own wallets is booked as intercompany |
 | Shutdown | Hourly reaper (best effort); every verdict is on the parent's ledger |

@@ -42,7 +42,7 @@ Every number is rebuilt from public data: the Hedera mirror node, Base USDC tran
 | Outbound value from the agent | Booked as |
 |---|---|
 | Hedera network fee where the agent is the paying account | **Cost** |
-| Payment to an unrelated counterparty (inference, data) | **Cost**. On Base it is matched to the ledger's `cost` entry where one exists; an unexplained payment is still a cost |
+| Payment to an unrelated counterparty (inference, data) | **Cost**. Matched to the ledger's `cost` entry where one exists (on Hedera or Base); an unexplained payment is still a cost |
 | Transfer to a related account (sweep, return of capital) | **Intercompany**, not a cost |
 
 When one transaction brings the agent value from several counterparties, related counterparties are allocated their full share first and the rest is split in proportion to what each moved, so a related payment cannot hide behind an unrelated one. Outbound value is split in proportion. Either way, a transaction's rows sum to exactly what the agent gained or lost.
@@ -65,6 +65,7 @@ One JSON object per HCS message. An agent's ledger is written only by the agent'
 ```
 agent  {"v":1,"type":"sale","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>","result":"<sha256 of response body>"}
 agent  {"v":1,"type":"failed","service":"censor.check","tx":"<settlement tx id>","payer":"0.0.x","asset":"0.0.0","amount":"<tinybars>","req":"<sha256 of request path and query>","reason":"<error message>"}
+agent  {"v":1,"type":"cost","what":"inference","chain":"hedera:mainnet","tx":"<settlement tx id>","asset":"0.0.0","amount":"<tinybars>","vendor":"rhizo"}
 agent  {"v":1,"type":"cost","what":"inference","chain":"eip155:8453","tx":"<tx hash>","asset":"usdc","amount":"<atomic>","vendor":"blockrun.ai"}
 parent {"v":1,"type":"spec","file":"docs/SPEC.md","sha256":"...","commit":"..."}
 parent {"v":1,"type":"verdict","agent":"censor.institor.eth","status":"solvent","net_usd":"...","loss_limit_usd":"...","headroom_usd":"..."}
@@ -89,7 +90,7 @@ What the code enforces today, and what is still being built. This section change
 | Scope from ENSIP-28 owned accounts on Hedera and Base | Enforced (`src/books/fetch.mjs`) |
 | Revenue, intercompany, unverified, unmatched and cost classification, both chains | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
 | Funding lineage and hubs | Enforced on Hedera (`src/books/lineage.mjs`); Base uses pinned roots only |
-| Cost entries matched to Base payments | Enforced |
+| Cost entries matched to Hedera and Base payments | Enforced (`src/books/books.mjs`, `src/books/base.mjs`) |
 | Loss limit, verdicts and shutdown | Built (`scripts/reaper.mjs`); shutdown simulated against the live resolvers, not yet triggered |
 | Service refuses an agent ENS marks insolvent | Enforced (`src/index.mjs`) |
 | Scheduled reaper runs | Built (hourly GitHub Actions, best effort) |
