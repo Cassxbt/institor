@@ -34,8 +34,13 @@ async function submit(agent, entry) {
   const c = client(agent.key)
   try {
     const tx = await new TopicMessageSubmitTransaction().setTopicId(ledgerOf(agent.label)).setMessage(message).execute(c)
-    const receipt = await tx.getReceipt(c)
-    return { status: receipt.status.toString(), sequence: Number(receipt.topicSequenceNumber), tx: tx.transactionId.toString() }
+    try {
+      const receipt = await tx.getReceipt(c)
+      return { status: receipt.status.toString(), sequence: Number(receipt.topicSequenceNumber), tx: tx.transactionId.toString() }
+    } catch (e) {
+      e.tx = tx.transactionId.toString()
+      throw e
+    }
   } finally {
     c.close()
   }

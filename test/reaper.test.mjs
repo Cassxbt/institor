@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeFunctionData } from 'viem'
-import { runReaper, sweepHederaAccount, reconcileSweepsFromBooks } from '../scripts/reaper.mjs'
+import { runReaper, sweepHederaAccount, reconcileSweepsFromBooks, logicalParentLedger, findShutdownTxsInChunks } from '../scripts/reaper.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 
 const PARENT_HEDERA = '0.0.10977549'
@@ -578,4 +578,328 @@ test('retry deduplicates SDK vs Mirror Node token tx ids, keeps latest prior swe
   })
   assert.equal(errRes.errors.length, 1)
   assert.equal(entriesErr.some(e => e.type === 'shutdown'), false)
+})
+
+test('missing recovery evidence defers shutdown, paginated log scan recovers older blocks, and zero-balance completes cleanly', async () => {
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const baseBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+
+  // Case 1: Total HCS outage on Run 1, empty lookup + lagging books on Run 2 -> defers finalization; Run 3 converges cleanly.
+  const ens1 = fakeEns()
+  let indexed = false
+  ens1.findShutdownTxs = async () => (indexed ? [{ tx: '0xens1', at: '25' }] : [])
+  const entries1 = []
+  let outage = true
+  let drained = false
+  const deps1 = {
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => ({
+      ...baseBooks,
+      rows: [
+        ...baseBooks.rows,
+        ...(indexed ? [{ chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -600_000_000n, usd: -0.30, tx: 'actual-sweep-tx', time: '30' }] : []),
+      ],
+    }),
+    readParentLedger: async () => [...entries1],
+    appendParent: async e => {
+      if (outage && e.type !== 'verdict') throw new Error('HCS outage')
+      entries1.push(e)
+      return e
+    },
+    ens: ens1,
+    sweepHedera: async () => (drained ? {} : ((drained = true), { hederaSweep: 'actual-sweep-tx' })),
+    sweepBase: async () => ({}), log: () => {}, error: () => {},
+  }
+  assert.equal((await runReaper(deps1)).errors.length, 1)
+  outage = false
+  const pendingRes = await runReaper(deps1)
+  assert.equal(pendingRes.errors.length, 1)
+  assert.equal(entries1.some(e => e.type === 'shutdown'), false)
+
+  indexed = true
+  assert.equal((await runReaper(deps1)).errors.length, 0)
+  const completed = entries1.filter(e => e.type === 'shutdown')
+  assert.equal(completed.length, 1)
+  assert.deepEqual(completed[0].ens, ['0xens1'])
+  assert.equal(completed[0].hedera_sweep, 'actual-sweep-tx')
+  assert.match(completed[0].op_id, /^shutdown:/)
+
+  // Case 2: Legitimately zero-balance account (spent down to <= fee reserve) finalizes with hedera_sweep: null.
+  const ensZero = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  ensZero.findShutdownTxs = async () => [{ tx: '0xenszero', at: '25' }]
+  const zeroEntries = []
+  const zeroBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -699_500_000n, usd: -0.34975, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.34975, netUsd: -0.34975 },
+  }
+  const zeroRes = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => zeroBooks, readParentLedger: async () => [...zeroEntries],
+    appendParent: async e => (zeroEntries.push(e), e), ens: ensZero,
+    sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(zeroRes.errors.length, 0)
+  const zeroStmt = zeroEntries.find(e => e.type === 'shutdown')
+  assert.deepEqual(zeroStmt.ens, ['0xenszero'])
+  assert.equal(zeroStmt.hedera_sweep, null)
+
+  // Case 3: findShutdownTxsInChunks paginates backwards across multiple 10k-block windows and surfaces pruned-history errors.
+  const scanned = []
+  const textTopic = '0x14cf4389d9a790cb32a054e033d7e3d3b78119dee4fea3c0983aac1db3f54015'
+  const statusTopic = '0xc92545da9d0cb787ea661b520ea7cccb135531670cfe99b94d301e8e673dba27'
+  const { encodeAbiParameters } = await import('viem')
+  const logData = encodeAbiParameters([{ type: 'string' }, { type: 'string' }], ['agent-status', 'insolvent'])
+  const foundOlder = await findShutdownTxsInChunks(
+    {
+      getBlockNumber: async () => 12_300_000n,
+      getLogs: async ({ fromBlock, toBlock }) => {
+        scanned.push([fromBlock, toBlock])
+        if (fromBlock <= 12_276_000n && toBlock >= 12_276_000n) {
+          return [{ topics: [textTopic, '0x00', statusTopic], data: logData, transactionHash: '0xoldens', blockNumber: 12_276_000n }]
+        }
+        return []
+      },
+      getBlock: async ({ blockNumber }) => ({ number: blockNumber, timestamp: 1796521000n }),
+    },
+    '0x2222222222222222222222222222222222222222',
+    { fromBlock: 12_274_000n },
+  )
+  assert.equal(scanned.length, 3)
+  assert.deepEqual(foundOlder, [{ tx: '0xoldens', at: '1796521000' }])
+
+  await assert.rejects(
+    findShutdownTxsInChunks(
+      {
+        getBlockNumber: async () => 12_300_000n,
+        getLogs: async ({ fromBlock }) => {
+          if (fromBlock < 12_290_000n) throw new Error('pruned history unavailable')
+          return []
+        },
+      },
+      '0x2222222222222222222222222222222222222222',
+      { fromBlock: 12_274_000n },
+    ),
+    /pruned history unavailable/,
+  )
+})
+
+test('late sweep receipt recovers from indexed books after HCS outage, handles partial token + Base, and is idempotent on rerun', async () => {
+  const ens = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  const agent = { key: 'agent-b', label: 'censor' }
+  const shutdownEntry = { type: 'shutdown', op_id: 'shutdown:base1', agent: 'censor.institor.eth', ens: ['0xens1'], hedera_sweep: 'initial-sweep', base_sweep: null }
+  const entries = [shutdownEntry]
+  let hbarDrained = false
+  let baseDrained = false
+  let tokenAssociated = false
+  let outage = true
+  let baseCalls = 0
+
+  const makeBooks = () => ({
+    scope: { hedera: ['0.0.10977857'], base: ['0x690932b5ec8c7a6078e3d106a1f90d3742b0b788'] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -600_000_000n, usd: -0.30, tx: 'initial-sweep', time: '25' },
+      { chain: 'hedera:mainnet', kind: 'unmatched', counterparty: '0.0.5555555', asset: 'HBAR', amount: 50_000_000n, usd: 0.025, tx: 'late-in', time: '28' },
+      { chain: 'eip155:8453', kind: 'unmatched', counterparty: '0x9999999999999999999999999999999999999999', asset: 'USDC (Base)', amount: 500_000n, usd: 0.5, tx: '0xlatein', time: '28' },
+      ...(hbarDrained ? [{ chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -50_000_000n, usd: -0.025, tx: 'late-hbar-tx', time: '30' }] : []),
+      ...(tokenAssociated ? [{ chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: '0.0.456858', amount: -5000n, usd: -0.005, tx: 'late-hts-tx', time: '35' }] : []),
+      ...(baseDrained ? [{ chain: 'eip155:8453', kind: 'intercompany', counterparty: PARENT_EVM, asset: 'USDC (Base)', amount: -500_000n, usd: -0.5, tx: '0xlatebase', time: '30' }] : []),
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  })
+
+  const runOnce = () => runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM,
+    evmOf: () => '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+    booksOf: async () => makeBooks(),
+    readParentLedger: async () => [...entries],
+    appendParent: async e => {
+      if (outage) throw new Error('HCS outage')
+      entries.push(e)
+      return e
+    },
+    ens,
+    sweepHedera: async () => {
+      if (!tokenAssociated) {
+        hbarDrained = true
+        const err = new Error('TOKEN_NOT_ASSOCIATED_TO_ACCOUNT')
+        err.partialHedera = { hederaSweep: 'late-hbar-tx', failedTokens: [{ token: '0.0.456858', amount: '5000', reason: 'TOKEN_NOT_ASSOCIATED_TO_ACCOUNT', recoverable: true }] }
+        throw err
+      }
+      return {}
+    },
+    sweepBase: async () => {
+      if (baseDrained) return {}
+      baseCalls++
+      baseDrained = true
+      return { baseSweep: '0xlatebase' }
+    },
+    log: () => {}, error: () => {},
+  })
+
+  // Run 1: HBAR sweeps, HTS fails, Base sweeps, HCS append fails -> error returned, zero sweep entries yet.
+  assert.equal((await runOnce()).errors.length, 1)
+  assert.equal(baseCalls, 1)
+  assert.equal(entries.filter(e => e.type === 'sweep').length, 0)
+
+  // Run 2 (fresh invocation after outage & token swept): recovers late-hbar-tx, late-hts-tx, and 0xlatebase with ZERO second Base transfer!
+  outage = false
+  tokenAssociated = true
+  assert.equal((await runOnce()).errors.length, 0)
+  assert.equal(baseCalls, 1)
+  const sweeps = entries.filter(e => e.type === 'sweep')
+  assert.equal(sweeps.length, 1)
+  assert.equal(sweeps[0].hedera_sweep, 'late-hbar-tx')
+  assert.equal(sweeps[0].base_sweep, '0xlatebase')
+  assert.deepEqual(sweeps[0].token_sweeps, [{ token: '0.0.456858', amount: '5000', tx: 'late-hts-tx' }])
+
+  // Run 3 (no-op rerun): adds zero new sweeps.
+  assert.equal((await runOnce()).errors.length, 0)
+  assert.equal(entries.filter(e => e.type === 'sweep').length, 1)
+})
+
+test('pre-shutdown HBAR/HTS/Base returns are excluded, multi-asset same-tx transfers preserved, and payloads stay under 1000 bytes', async () => {
+  const agent = { key: 'agent-b', label: 'censor' }
+  const ens = fakeEns({ roleBit: 0n, status: 'insolvent', endpoints: { 'agent-endpoint[x402]': '', 'agent-endpoint[web]': '' } })
+  ens.findShutdownTxs = async () => [{ tx: '0xens3', at: '25' }]
+
+  // Historical HBAR, HTS, and Base returns at time 15 (before insolvency at 20 and ENS at 25), plus 12 real post-shutdown HTS sweeps (two sharing one tx id!).
+  const postTokens = Array.from({ length: 12 }, (_, i) => ({
+    chain: 'hedera:mainnet',
+    kind: 'intercompany',
+    counterparty: PARENT_HEDERA,
+    asset: `0.0.${500000 + i}`,
+    amount: BigInt(-(i + 1) * 1000),
+    usd: 0,
+    tx: i < 2 ? '0.0.10977857-1796524000-000000001' : `0.0.10977857-17965240${String(i).padStart(2, '0')}-000000001`,
+    time: String(30 + i),
+  }))
+  const books = {
+    scope: { hedera: ['0.0.10977857'], base: ['0x690932b5ec8c7a6078e3d106a1f90d3742b0b788'] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -200_000_000n, usd: -0.10, tx: 'old-hbar-return', time: '15' },
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: '0.0.456858', amount: -1000n, usd: -0.001, tx: 'old-hts-return', time: '15' },
+      { chain: 'eip155:8453', kind: 'intercompany', counterparty: PARENT_EVM, asset: 'USDC (Base)', amount: -100_000n, usd: -0.10, tx: '0xoldbasereturn', time: '15' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -400_000_000n, usd: -0.20, tx: 'real-hbar-sweep', time: '30' },
+      { chain: 'eip155:8453', kind: 'intercompany', counterparty: PARENT_EVM, asset: 'USDC (Base)', amount: -200_000n, usd: -0.20, tx: '0xrealbasesweep', time: '31' },
+      ...postTokens,
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+
+  const entries = []
+  const runOnce = () => runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM,
+    evmOf: () => '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+    booksOf: async () => books, readParentLedger: async () => [...entries],
+    appendParent: async e => {
+      const bytes = Buffer.byteLength(JSON.stringify({ v: 1, ...e }))
+      assert.ok(bytes <= 1000, `HCS entry exceeded 1000 bytes: ${bytes}`)
+      entries.push(e)
+      return e
+    },
+    ens, sweepHedera: async () => ({}), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+
+  assert.equal((await runOnce()).errors.length, 0)
+  const stmt = entries.find(e => e.type === 'shutdown')
+  assert.equal(stmt.hedera_sweep, 'real-hbar-sweep')
+  assert.equal(stmt.base_sweep, '0xrealbasesweep')
+  const allRecordedTokens = entries.flatMap(e => e.token_sweeps ?? [])
+  assert.equal(allRecordedTokens.length, 12)
+  assert.ok(!allRecordedTokens.some(t => t.tx === 'old-hts-return'))
+  assert.ok(allRecordedTokens.some(t => t.token === '0.0.500000' && t.tx === '0.0.10977857-1796524000-000000001'))
+  assert.ok(allRecordedTokens.some(t => t.token === '0.0.500001' && t.tx === '0.0.10977857-1796524000-000000001'))
+
+  // Rerun must append zero new entries (no duplicates).
+  const countBefore = entries.length
+  assert.equal((await runOnce()).errors.length, 0)
+  assert.equal(entries.length, countBefore)
+})
+
+test('delayed HCS index across independent runs produces identical op_id and collapses to one logical shutdown or sweep', async () => {
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const committed = []
+  const visible = []
+  let drained = false
+  let loseResponse = true
+  let indexLag = false
+  let seq = 0
+
+  const ens = fakeEns()
+  ens.findShutdownTxs = async () => [{ tx: '0xens1', at: '25' }]
+  const makeBooks = () => ({
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', asset: 'HBAR', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+      ...(drained ? [{ chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -600_000_000n, usd: -0.30, tx: 'actual-sweep-tx', time: '30' }] : []),
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  })
+  const runOnce = () => runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => makeBooks(),
+    readParentLedger: async () => [...visible],
+    appendParent: async e => {
+      const stored = { ...e, sequence: ++seq }
+      committed.push(stored)
+      if (e.type === 'shutdown' && loseResponse) {
+        loseResponse = false
+        indexLag = true
+        throw new Error('receipt timeout; committed but not indexed')
+      }
+      if (!indexLag) visible.push(stored)
+      return stored
+    },
+    ens,
+    sweepHedera: async () => (drained ? {} : ((drained = true), { hederaSweep: 'actual-sweep-tx' })),
+    sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+
+  // Process 1: commits shutdown, loses receipt while Mirror Node starts lagging (hides both shutdown & partial).
+  assert.equal((await runOnce()).errors.length, 1)
+  // Process 2 (prompt retry while Mirror Node still lags): at-least-once publication carries identical deterministic op_id and zero second transfer.
+  assert.equal((await runOnce()).errors.length, 0)
+  const rawShutdowns = committed.filter(e => e.type === 'shutdown')
+  assert.ok(rawShutdowns.length >= 1)
+  assert.ok(rawShutdowns.every(s => s.op_id === rawShutdowns[0].op_id && s.hedera_sweep === 'actual-sweep-tx' && s.ens[0] === '0xens1'))
+
+  // Mirror Node catches up: logical consumer collapses duplicate physical messages to ONE logical shutdown (earliest sequence).
+  visible.splice(0, visible.length, ...committed)
+  indexLag = false
+  const logical = logicalParentLedger(visible)
+  const logicalShutdowns = logical.filter(e => e.type === 'shutdown' && e.agent === 'canary.institor.eth')
+  assert.equal(logicalShutdowns.length, 1)
+  assert.equal(logicalShutdowns[0].sequence, rawShutdowns[0].sequence)
+
+  // Process 3 (after convergence): zero further shutdown submissions.
+  const committedBefore = committed.filter(e => e.type === 'shutdown').length
+  assert.equal((await runOnce()).errors.length, 0)
+  assert.equal(committed.filter(e => e.type === 'shutdown').length, committedBefore)
+
+  // Duplicate physical late sweeps with identical op_id or already-covered receipts also collapse to one logical sweep.
+  const dupLate = [
+    logicalShutdowns[0],
+    { type: 'sweep', op_id: 'sweep:abc123', agent: 'canary.institor.eth', hedera_sweep: 'late-1', base_sweep: null, sequence: 10 },
+    { type: 'sweep', op_id: 'sweep:abc123', agent: 'canary.institor.eth', hedera_sweep: 'late-1', base_sweep: null, sequence: 11 },
+    { type: 'sweep', agent: 'canary.institor.eth', hedera_sweep: 'late-1', base_sweep: null, sequence: 12 },
+  ]
+  const logicalLate = logicalParentLedger(dupLate).filter(e => e.type === 'sweep')
+  assert.equal(logicalLate.length, 1)
+  assert.equal(logicalLate[0].sequence, 10)
 })

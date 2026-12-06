@@ -3,7 +3,9 @@
 //
 // Shutdown order (docs/SPEC.md): one atomic ENS multicall (revoke agent-status role, mark insolvent,
 // clear endpoints), sweep Hedera HBAR + HTS tokens and Base USDC (when in scope) to the parent, then
-// post the final statement. Partial sweeps are recorded so retries resume without losing tx ids.
+// post the final statement with a deterministic op_id. Publication is at-least-once across stateless
+// runners; consumers deduplicate logically via logicalParentLedger().
+import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { createPublicClient, createWalletClient, decodeAbiParameters, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
 import { sepolia } from 'viem/chains'
@@ -14,7 +16,7 @@ import { accounts, client as hederaClient, mirror } from '../src/hedera.mjs'
 import { append, read } from '../src/ledger.mjs'
 import { normalizeTxId } from '../src/books/books.mjs'
 import { booksOf as defaultBooksOf } from '../src/books/fetch.mjs'
-import { evaluate } from '../src/solvency.mjs'
+import { LOSS_LIMIT, evaluate, seedOf } from '../src/solvency.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 import { dnsName } from '../src/ens/profile.mjs'
 import { transferUsdc, usdcBalance } from '../src/base-transfer.mjs'
@@ -25,12 +27,158 @@ const HBAR_FEE_RESERVE = 1_000_000n
 const HTS_SWEEP_FEE_RESERVE = 3_000_000n
 const TEXT_CHANGED_TOPIC = '0x14cf4389d9a790cb32a054e033d7e3d3b78119dee4fea3c0983aac1db3f54015'
 const STATUS_RESOURCE_HEX = keccak256(stringToHex('agent-status'))
-const ENS_LOG_LOOKBACK_BLOCKS = 10_000n
+// First Sepolia block that can hold institor.eth resolver activity (Scout deployed at 12274267).
+const SEPOLIA_GENESIS_BLOCK = 12_274_000n
+const ENS_LOG_CHUNK_BLOCKS = 10_000n
+const MAX_LEDGER_BYTES = 1000
+const CROSS_CHAIN_SKEW_NS = 15_000_000_000n
+const UNIX_EPOCH_FLOOR_NS = 1_000_000_000_000_000_000n
 const PERMANENT_TOKEN_ERRORS = /\b(ACCOUNT_FROZEN_FOR_TOKEN|ACCOUNT_KYC_NOT_GRANTED_FOR_TOKEN|TOKEN_WAS_DELETED|TOKEN_IS_PAUSED|ACCOUNT_DELETED)\b/i
 const HEDERA_STATUS_CODE = /\b([A-Z]{2,}(?:_[A-Z0-9]+){2,})\b/
+const HEDERA_TX_PATTERN = /^\d+\.\d+\.\d+[@-]\d+[.-]\d+$/
+
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
 const shortReason = msg => String(msg).match(HEDERA_STATUS_CODE)?.[1] ?? String(msg).slice(0, 80)
-const dedupeTokenSweeps = list => [...new Map(list.map(t => [normalizeTxId(t.tx), t])).values()]
+const payloadBytes = entry => Buffer.byteLength(JSON.stringify({ v: 1, ...entry }))
+const shortHash = text => createHash('sha256').update(text).digest('hex').slice(0, 16)
+
+function safeNormalizeTxId(id) {
+  const s = String(id ?? '').trim()
+  if (!s) return ''
+  return HEDERA_TX_PATTERN.test(s) ? normalizeTxId(s) : s.toLowerCase()
+}
+
+const tokenKey = t => `${t.token}:${safeNormalizeTxId(t.tx)}`
+const dedupeTokenSweeps = list => [...new Map(list.filter(t => t?.token && t?.tx).map(t => [tokenKey(t), t])).values()]
+const dedupeTxIds = list => [...new Map(list.filter(Boolean).map(tx => [safeNormalizeTxId(tx), tx])).values()]
+const dedupeRestricted = list => [...new Map(list.filter(t => t?.token).map(t => [t.token, t])).values()]
+
+// Parses decimal-second timestamps ('1796523000.123456789', '30') into exact BigInt nanoseconds;
+// BigInt inputs are already nanosecond timestamps (as returned by parseTime / insolvencyBoundary).
+function parseTime(t) {
+  if (t == null || t === '') return null
+  if (typeof t === 'bigint') return t
+  const s = String(t).trim()
+  const m = /^(\d+)(?:\.(\d{1,9})\d*)?$/.exec(s)
+  if (!m) return null
+  return BigInt(m[1]) * 1_000_000_000n + BigInt((m[2] ?? '').padEnd(9, '0'))
+}
+
+const maxTime = (...vals) => vals.reduce((best, v) => (v != null && (best == null || v > best) ? v : best), null)
+const withSkewFloor = t => (t == null ? null : t >= UNIX_EPOCH_FLOOR_NS ? t - CROSS_CHAIN_SKEW_NS : t)
+
+function shutdownOpId(agentName, ensTxs) {
+  const canonical = [...new Set(ensTxs.map(safeNormalizeTxId))].sort().join(',')
+  return `shutdown:${shortHash(`${agentName}:${canonical}`)}`
+}
+
+function sweepOpId(agentName, { hederaSweeps = [], tokenSweeps = [], baseSweeps = [], failedTokens = [], restrictedTokens = [] }) {
+  const parts = [
+    agentName,
+    [...new Set(hederaSweeps.map(safeNormalizeTxId))].sort().join(','),
+    [...new Set(tokenSweeps.map(t => `${tokenKey(t)}:${t.amount ?? ''}`))].sort().join(','),
+    [...new Set(baseSweeps.map(safeNormalizeTxId))].sort().join(','),
+    [...new Set(failedTokens.map(t => `${t.token}:${t.reason ?? ''}`))].sort().join(','),
+    [...new Set(restrictedTokens.map(t => `${t.token}:${t.reason ?? ''}`))].sort().join(','),
+  ]
+  return `sweep:${shortHash(parts.join('|'))}`
+}
+
+// Collapses duplicate physical HCS publications into canonical logical parent events (earliest consensus entry wins).
+export function logicalParentLedger(entries) {
+  const out = []
+  const shutdownAgents = new Set()
+  const seenSweepOps = new Set()
+  const covered = new Map()
+  const bagOf = agent => {
+    let bag = covered.get(agent)
+    if (!bag) {
+      bag = { hedera: new Set(), tokens: new Set(), base: new Set() }
+      covered.set(agent, bag)
+    }
+    return bag
+  }
+  const addReceipts = (bag, e) => {
+    for (const tx of [e.hedera_sweep, ...(e.hedera_sweeps ?? [])]) if (tx) bag.hedera.add(safeNormalizeTxId(tx))
+    for (const t of e.token_sweeps ?? []) if (t?.token && t?.tx) bag.tokens.add(tokenKey(t))
+    for (const tx of [e.base_sweep, ...(e.base_sweeps ?? [])]) if (tx) bag.base.add(safeNormalizeTxId(tx))
+  }
+
+  for (const e of entries ?? []) {
+    if (e?.type === 'shutdown') {
+      if (shutdownAgents.has(e.agent)) continue
+      shutdownAgents.add(e.agent)
+      addReceipts(bagOf(e.agent), e)
+      out.push(e)
+      continue
+    }
+    if (e?.type === 'sweep' && !e.partial) {
+      if (e.op_id) {
+        const key = `${e.agent}:${e.op_id}`
+        if (seenSweepOps.has(key)) continue
+        seenSweepOps.add(key)
+      }
+      const bag = bagOf(e.agent)
+      const hTxs = [e.hedera_sweep, ...(e.hedera_sweeps ?? [])].filter(Boolean).map(safeNormalizeTxId)
+      const tKeys = (e.token_sweeps ?? []).filter(t => t?.token && t?.tx).map(tokenKey)
+      const bTxs = [e.base_sweep, ...(e.base_sweeps ?? [])].filter(Boolean).map(safeNormalizeTxId)
+      const hasStatusFlags = Boolean(e.failed_tokens?.length || e.restricted_tokens?.length)
+      const hasReceipts = hTxs.length + tKeys.length + bTxs.length > 0
+      if (!hasStatusFlags && hasReceipts && hTxs.every(x => bag.hedera.has(x)) && tKeys.every(x => bag.tokens.has(x)) && bTxs.every(x => bag.base.has(x))) {
+        continue
+      }
+      addReceipts(bag, e)
+      out.push(e)
+      continue
+    }
+    out.push(e)
+  }
+  return out
+}
+
+// Scans backwards in fixed chunks from chain head to fromBlock so older shutdowns are recovered on
+// archival RPCs and pruned-history / transient RPC errors propagate instead of looking like empty history.
+export async function findShutdownTxsInChunks(client, resolver, { fromBlock = SEPOLIA_GENESIS_BLOCK, chunkSize = ENS_LOG_CHUNK_BLOCKS } = {}) {
+  const head = await client.getBlockNumber()
+  const floor = fromBlock > head ? 0n : fromBlock
+  const blockTimes = new Map()
+  const blockTimeOf = async blockNumber => {
+    if (blockNumber == null || !client.getBlock) return null
+    if (!blockTimes.has(blockNumber)) {
+      const blk = await client.getBlock({ blockNumber })
+      blockTimes.set(blockNumber, blk?.timestamp != null ? String(blk.timestamp) : null)
+    }
+    return blockTimes.get(blockNumber)
+  }
+
+  for (let toBlock = head; toBlock >= floor; ) {
+    const chunkFrom = toBlock >= floor + chunkSize - 1n ? toBlock - (chunkSize - 1n) : floor
+    const logs = await client.getLogs({ address: resolver, fromBlock: chunkFrom, toBlock })
+    const matches = []
+    for (const l of logs) {
+      if (l.topics?.[0] !== TEXT_CHANGED_TOPIC || l.topics?.[2] !== STATUS_RESOURCE_HEX) continue
+      try {
+        const [key, value] = decodeAbiParameters([{ type: 'string' }, { type: 'string' }], l.data)
+        if (key === 'agent-status' && value === 'insolvent') matches.push(l)
+      } catch {}
+    }
+    if (matches.length) {
+      const seen = new Set()
+      const out = []
+      for (const l of matches) {
+        const norm = safeNormalizeTxId(l.transactionHash)
+        if (seen.has(norm)) continue
+        seen.add(norm)
+        const at = await blockTimeOf(l.blockNumber)
+        out.push(at != null ? { tx: l.transactionHash, at } : { tx: l.transactionHash })
+      }
+      return out
+    }
+    if (chunkFrom === floor) break
+    toBlock = chunkFrom - 1n
+  }
+  return []
+}
 
 function defaultEns() {
   const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }) })
@@ -38,20 +186,7 @@ function defaultEns() {
     getResolver: name => client.getEnsResolver({ name: normalize(name) }),
     readRoles: (resolver, resource, addr) => client.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [resource, addr] }),
     readText: (name, key) => client.getEnsText({ name: normalize(name), key }),
-    findShutdownTxs: async resolver => {
-      const head = await client.getBlockNumber()
-      const fromBlock = head > ENS_LOG_LOOKBACK_BLOCKS ? head - ENS_LOG_LOOKBACK_BLOCKS : 0n
-      const logs = await client.getLogs({ address: resolver, fromBlock, toBlock: head })
-      const txs = []
-      for (const l of logs) {
-        if (l.topics[0] !== TEXT_CHANGED_TOPIC || l.topics[2] !== STATUS_RESOURCE_HEX) continue
-        try {
-          const [key, value] = decodeAbiParameters([{ type: 'string' }, { type: 'string' }], l.data)
-          if (key === 'agent-status' && value === 'insolvent') txs.push(l.transactionHash)
-        } catch {}
-      }
-      return [...new Set(txs)]
-    },
+    findShutdownTxs: (resolver, opts) => findShutdownTxsInChunks(client, resolver, opts),
     sendMulticall: async (resolver, calls) => {
       const parent = account(fleet.parent.key)
       const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }), account: parent })
@@ -63,21 +198,209 @@ function defaultEns() {
   }
 }
 
-// Reconstructs outbound sweep receipts from already-loaded public chain rows when a prior run
-// lost its HCS checkpoint during an outage.
-export function reconcileSweepsFromBooks(books, parentHedera, parentEvm) {
+function parseEnsLookup(items) {
+  const txs = []
+  let earliestAt = null
+  for (const item of items ?? []) {
+    const tx = typeof item === 'string' ? item : item?.tx
+    const at = typeof item === 'object' ? parseTime(item?.at) : null
+    if (tx) txs.push(tx)
+    if (at != null && (earliestAt == null || at < earliestAt)) earliestAt = at
+  }
+  return { txs: dedupeTxIds(txs), ensAt: earliestAt }
+}
+
+// Chronological timestamp at which the agent entered its current insolvency (matching src/solvency.mjs).
+export function insolvencyBoundary(books, parentHedera, parentEvm) {
   const rows = books?.rows ?? []
-  const hederaOut = rows.filter(r => r.chain === 'hedera:mainnet' && r.kind === 'intercompany' && r.counterparty === parentHedera && BigInt(r.amount) < 0n)
-  const hbarRow = hederaOut.filter(r => r.asset === 'HBAR').at(-1)
+  const seed = seedOf(rows, parentHedera, parentEvm)
+  if (!seed) return null
+  const lossLimitUsd = seed.usd * LOSS_LIMIT
+  const ordered = rows
+    .map((r, i) => ({ r, i, t: parseTime(r.time) }))
+    .filter(x => x.t != null)
+    .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.i - b.i))
+  let netUsd = 0
+  let wasInsolvent = false
+  let crossedAt = null
+  for (const { r, t } of ordered) {
+    if (r.kind !== 'revenue' && r.kind !== 'cost') continue
+    netUsd += Number(r.usd ?? 0)
+    const nowInsolvent = netUsd < -lossLimitUsd
+    if (nowInsolvent && !wasInsolvent) crossedAt = t
+    wasInsolvent = nowInsolvent
+  }
+  return wasInsolvent ? crossedAt : null
+}
+
+function bookHbarBalance(books) {
+  return (books?.rows ?? [])
+    .filter(r => r.chain === 'hedera:mainnet' && (r.asset ?? 'HBAR') === 'HBAR')
+    .reduce((sum, r) => sum + BigInt(r.amount), 0n)
+}
+
+function bookTokenBalances(books) {
+  const map = new Map()
+  for (const r of books?.rows ?? []) {
+    if (r.chain !== 'hedera:mainnet' || !r.asset || r.asset === 'HBAR') continue
+    map.set(r.asset, (map.get(r.asset) ?? 0n) + BigInt(r.amount))
+  }
+  return map
+}
+
+function bookBaseBalance(books) {
+  return (books?.rows ?? [])
+    .filter(r => r.chain === 'eip155:8453')
+    .reduce((sum, r) => sum + BigInt(r.amount), 0n)
+}
+
+function booksHasTx(books, chain, tx) {
+  const target = safeNormalizeTxId(tx)
+  return (books?.rows ?? []).some(r => r.chain === chain && safeNormalizeTxId(r.tx) === target)
+}
+
+// Reconstructs outbound sweep receipts strictly at or after a verified operation boundary, honoring
+// agent scope, parent recipient, asset identity, and already-acknowledged transfer exclusions.
+export function reconcileSweepsFromBooks(
+  books,
+  parentHedera,
+  parentEvm,
+  { since, hasBase = true, excludeHedera = new Set(), excludeTokens = new Set(), excludeBase = new Set() } = {},
+) {
+  const empty = { hederaSweep: null, hederaSweeps: [], tokenSweeps: [], baseSweep: null, baseSweeps: [] }
+  const boundary = since !== undefined ? since : insolvencyBoundary(books, parentHedera, parentEvm)
+  const sinceNs = parseTime(boundary)
+  if (sinceNs == null) return empty
+
+  const rows = (books?.rows ?? []).filter(r => {
+    const t = parseTime(r.time)
+    return t != null && t >= sinceNs
+  })
+  const hasHederaScope = Boolean(books?.scope?.hedera?.length)
+  const hasBaseScope = Boolean(hasBase && parentEvm && books?.scope?.base?.length)
+
+  const hederaOut = hasHederaScope && parentHedera
+    ? rows.filter(r => r.chain === 'hedera:mainnet' && r.kind === 'intercompany' && r.counterparty === parentHedera && BigInt(r.amount) < 0n)
+    : []
+  const hederaSweeps = dedupeTxIds(
+    hederaOut
+      .filter(r => (r.asset ?? 'HBAR') === 'HBAR' && !excludeHedera.has(safeNormalizeTxId(r.tx)))
+      .map(r => r.tx),
+  )
   const tokenSweeps = dedupeTokenSweeps(
     hederaOut
-      .filter(r => r.asset !== 'HBAR')
+      .filter(r => r.asset && r.asset !== 'HBAR' && !excludeTokens.has(`${r.asset}:${safeNormalizeTxId(r.tx)}`))
       .map(r => ({ token: r.asset, amount: (-BigInt(r.amount)).toString(), tx: r.tx })),
   )
-  const baseRow = parentEvm
-    ? rows.filter(r => r.chain === 'eip155:8453' && r.kind === 'intercompany' && r.counterparty?.toLowerCase() === parentEvm.toLowerCase() && BigInt(r.amount) < 0n).at(-1)
-    : null
-  return { hederaSweep: hbarRow?.tx ?? null, tokenSweeps, baseSweep: baseRow?.tx ?? null }
+  const baseSweeps = hasBaseScope
+    ? dedupeTxIds(
+        rows
+          .filter(r => r.chain === 'eip155:8453' && r.kind === 'intercompany' && r.counterparty?.toLowerCase() === parentEvm.toLowerCase() && BigInt(r.amount) < 0n && !excludeBase.has(safeNormalizeTxId(r.tx)))
+          .map(r => r.tx),
+      )
+    : []
+
+  return {
+    hederaSweep: hederaSweeps.at(-1) ?? null,
+    hederaSweeps,
+    tokenSweeps,
+    baseSweep: baseSweeps.at(-1) ?? null,
+    baseSweeps,
+  }
+}
+
+// Packs sweep arrays across one or more HCS entries, keeping every message within the 1,000-byte cap.
+function buildSweepEntries({ agent, partial = false, ens = [], hederaSweeps = [], tokenSweeps = [], baseSweeps = [], failedTokens = [], restrictedTokens = [] }) {
+  const makeEntry = ({ includeHead = false, tokens = [], failed = [], restricted = [], hList = [], bList = [] }) => {
+    const base = {
+      type: 'sweep',
+      agent,
+      ...(partial && { partial: true }),
+      ...(includeHead && ens.length && { ens }),
+      hedera_sweep: hList.at(-1) ?? null,
+      ...(hList.length > 1 && { hedera_sweeps: hList }),
+      ...(tokens.length && { token_sweeps: tokens }),
+      ...(failed.length && { failed_tokens: failed }),
+      ...(restricted.length && { restricted_tokens: restricted }),
+      base_sweep: bList.at(-1) ?? null,
+      ...(bList.length > 1 && { base_sweeps: bList }),
+    }
+    if (!partial) {
+      base.op_id = sweepOpId(agent, { hederaSweeps: hList, tokenSweeps: tokens, baseSweeps: bList, failedTokens: failed, restrictedTokens: restricted })
+    }
+    return base
+  }
+
+  const single = makeEntry({ includeHead: true, tokens: tokenSweeps, failed: failedTokens, restricted: restrictedTokens, hList: hederaSweeps, bList: baseSweeps })
+  if (payloadBytes(single) <= MAX_LEDGER_BYTES) return [single]
+
+  const out = []
+  let hRem = [...hederaSweeps]
+  let bRem = [...baseSweeps]
+  let tRem = [...tokenSweeps]
+  let fRem = [...failedTokens]
+  let rRem = [...restrictedTokens]
+  let first = true
+
+  while (first || hRem.length || bRem.length || tRem.length || fRem.length || rRem.length) {
+    const chunkH = []
+    const chunkB = []
+    const chunkT = []
+    const chunkF = []
+    const chunkR = []
+    const tryAdd = (src, dst) => {
+      while (src.length) {
+        dst.push(src[0])
+        const candidate = makeEntry({ includeHead: first, tokens: chunkT, failed: chunkF, restricted: chunkR, hList: chunkH, bList: chunkB })
+        if (payloadBytes(candidate) <= MAX_LEDGER_BYTES) {
+          src.shift()
+        } else {
+          dst.pop()
+          break
+        }
+      }
+    }
+    tryAdd(hRem, chunkH)
+    tryAdd(bRem, chunkB)
+    tryAdd(tRem, chunkT)
+    tryAdd(fRem, chunkF)
+    tryAdd(rRem, chunkR)
+
+    const entry = makeEntry({ includeHead: first, tokens: chunkT, failed: chunkF, restricted: chunkR, hList: chunkH, bList: chunkB })
+    if (!chunkH.length && !chunkB.length && !chunkT.length && !chunkF.length && !chunkR.length && !first) {
+      throw new Error('sweep entry cannot fit within HCS 1000-byte payload limit')
+    }
+    out.push(entry)
+    first = false
+  }
+  return out
+}
+
+// Splits overflow token_sweeps into preceding partial sweep entries if the final shutdown would exceed 1,000 bytes.
+function planShutdownEntries(statement, { tokenSweeps = [], hederaSweeps = [], baseSweeps = [] }) {
+  if (payloadBytes(statement) <= MAX_LEDGER_BYTES) return { overflow: [], statement }
+  const keptTokens = [...tokenSweeps]
+  const overflowTokens = []
+  let finalStmt = { ...statement }
+
+  while (payloadBytes(finalStmt) > MAX_LEDGER_BYTES && keptTokens.length) {
+    overflowTokens.unshift(keptTokens.pop())
+    finalStmt = { ...finalStmt }
+    if (keptTokens.length) finalStmt.token_sweeps = keptTokens
+    else delete finalStmt.token_sweeps
+  }
+  const overflow = overflowTokens.length
+    ? buildSweepEntries({ agent: statement.agent, partial: true, ens: statement.ens, tokenSweeps: overflowTokens })
+    : []
+  if (payloadBytes(finalStmt) > MAX_LEDGER_BYTES && hederaSweeps.length > 1) {
+    delete finalStmt.hedera_sweeps
+    overflow.push(...buildSweepEntries({ agent: statement.agent, partial: true, hederaSweeps }))
+  }
+  if (payloadBytes(finalStmt) > MAX_LEDGER_BYTES && baseSweeps.length > 1) {
+    delete finalStmt.base_sweeps
+    overflow.push(...buildSweepEntries({ agent: statement.agent, partial: true, baseSweeps }))
+  }
+  return { overflow, statement: finalStmt }
 }
 
 // Reads balances via Mirror Node (AccountBalanceQuery returns BUSY on consensus v0.77+ and omits HTS tokens)
@@ -192,11 +515,50 @@ async function defaultSweepBase(agent) {
 
 function priorProgress(parentEntries, name) {
   const partials = parentEntries.filter(e => e.type === 'sweep' && e.partial && e.agent === name)
-  const ens = [...new Set(partials.flatMap(e => (Array.isArray(e.ens) ? e.ens : [])))]
-  const hederaSweep = partials.map(e => e.hedera_sweep).filter(Boolean).at(-1) ?? null
+  const ens = dedupeTxIds(partials.flatMap(e => (Array.isArray(e.ens) ? e.ens : [])))
+  const hederaSweeps = dedupeTxIds(partials.flatMap(e => [...(e.hedera_sweeps ?? []), ...(e.hedera_sweep ? [e.hedera_sweep] : [])]))
   const tokenSweeps = dedupeTokenSweeps(partials.flatMap(e => (Array.isArray(e.token_sweeps) ? e.token_sweeps : [])))
-  const baseSweep = partials.map(e => e.base_sweep).filter(Boolean).at(-1) ?? null
-  return { ens, hederaSweep, tokenSweeps, baseSweep }
+  const baseSweeps = dedupeTxIds(partials.flatMap(e => [...(e.base_sweeps ?? []), ...(e.base_sweep ? [e.base_sweep] : [])]))
+  const restrictedTokens = dedupeRestricted(partials.flatMap(e => (Array.isArray(e.restricted_tokens) ? e.restricted_tokens : [])))
+  return { ens, hederaSweeps, hederaSweep: hederaSweeps.at(-1) ?? null, tokenSweeps, baseSweeps, baseSweep: baseSweeps.at(-1) ?? null, restrictedTokens }
+}
+
+function recordedReceipts(parentEntries, name) {
+  const relevant = parentEntries.filter(e => e.agent === name && (e.type === 'shutdown' || e.type === 'sweep'))
+  const hedera = new Set()
+  const tokens = new Set()
+  const base = new Set()
+  const restricted = []
+  for (const e of relevant) {
+    for (const tx of [e.hedera_sweep, ...(e.hedera_sweeps ?? [])]) if (tx) hedera.add(safeNormalizeTxId(tx))
+    for (const t of e.token_sweeps ?? []) if (t?.token && t?.tx) tokens.add(tokenKey(t))
+    for (const tx of [e.base_sweep, ...(e.base_sweeps ?? [])]) if (tx) base.add(safeNormalizeTxId(tx))
+    for (const t of e.restricted_tokens ?? []) if (t?.token) restricted.push(t)
+  }
+  return { hedera, tokens, base, restrictedTokens: dedupeRestricted(restricted) }
+}
+
+function hasNovelProgress(prior, { ens = [], hederaSweeps = [], tokenSweeps = [], baseSweeps = [], failedTokens = [], restrictedTokens = [] }) {
+  const priorEns = new Set(prior.ens.map(safeNormalizeTxId))
+  const priorH = new Set(prior.hederaSweeps.map(safeNormalizeTxId))
+  const priorT = new Set(prior.tokenSweeps.map(tokenKey))
+  const priorB = new Set(prior.baseSweeps.map(safeNormalizeTxId))
+  const priorR = new Set(prior.restrictedTokens.map(t => t.token))
+  return (
+    failedTokens.length > 0 ||
+    ens.some(tx => !priorEns.has(safeNormalizeTxId(tx))) ||
+    hederaSweeps.some(tx => !priorH.has(safeNormalizeTxId(tx))) ||
+    tokenSweeps.some(t => !priorT.has(tokenKey(t))) ||
+    baseSweeps.some(tx => !priorB.has(safeNormalizeTxId(tx))) ||
+    restrictedTokens.some(t => !priorR.has(t.token))
+  )
+}
+
+async function appendPartialBestEffort(appendParent, payload) {
+  const chunks = buildSweepEntries({ ...payload, partial: true })
+  for (const entry of chunks) {
+    await appendParent(entry).catch(() => {})
+  }
 }
 
 async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, readParentLedger, evmOf, parentHedera, parentEvm, log }) {
@@ -221,100 +583,116 @@ async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sw
 
   let ensTx = null
   if (calls.length) ensTx = await ens.sendMulticall(resolver, calls)
-  let allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
+  let allEns = dedupeTxIds([...prior.ens, ...(ensTx ? [ensTx] : [])])
+  let ensAt = null
   if (!calls.length && !allEns.length && ens.findShutdownTxs) {
-    // Propagate Sepolia RPC errors so a transient outage retries instead of cementing ens: [].
-    const found = await ens.findShutdownTxs(resolver)
-    allEns = [...new Set([...allEns, ...found])]
+    // Propagate Sepolia RPC / pruned-history errors so transient outages retry instead of cementing empty ENS evidence.
+    const parsed = parseEnsLookup(await ens.findShutdownTxs(resolver))
+    allEns = dedupeTxIds([...allEns, ...parsed.txs])
+    ensAt = parsed.ensAt
   }
 
   let hedera
   try {
     hedera = await sweepHedera(agent, log)
   } catch (e) {
-    // Persist ENS multicall, completed sweeps, and explicit failed tokens before failing so retries never lose them.
-    const partialTokens = dedupeTokenSweeps([...prior.tokenSweeps, ...(e.partialHedera?.tokenSweeps ?? [])])
-    const partialHbar = e.partialHedera?.hederaSweep ?? prior.hederaSweep ?? null
+    // Persist ENS multicall, completed sweeps, and explicit failed tokens before failing so retries retain them.
+    const partialH = dedupeTxIds([...prior.hederaSweeps, ...(e.partialHedera?.hederaSweep ? [e.partialHedera.hederaSweep] : [])])
+    const partialT = dedupeTokenSweeps([...prior.tokenSweeps, ...(e.partialHedera?.tokenSweeps ?? [])])
     const failedTokens = e.partialHedera?.failedTokens ?? []
-    if (allEns.length || partialHbar || partialTokens.length || failedTokens.length) {
-      await appendParent({
-        type: 'sweep',
-        agent: name,
-        partial: true,
-        ens: allEns,
-        hedera_sweep: partialHbar,
-        ...(partialTokens.length && { token_sweeps: partialTokens }),
-        ...(failedTokens.length && { failed_tokens: failedTokens }),
-      }).catch(() => {})
+    if (allEns.length || partialH.length || partialT.length || failedTokens.length) {
+      await appendPartialBestEffort(appendParent, { agent: name, ens: allEns, hederaSweeps: partialH, tokenSweeps: partialT, failedTokens })
     }
     throw e
   }
 
-  // Only backfill outbound transfers from public books when recovering an interrupted shutdown.
-  const recovering = !calls.length || Boolean(prior.ens.length || prior.hederaSweep || prior.tokenSweeps.length)
-  const reconciled = recovering ? reconcileSweepsFromBooks(books, parentHedera, parentEvm) : { hederaSweep: null, tokenSweeps: [], baseSweep: null }
-  const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? reconciled.hederaSweep ?? null
+  // Only backfill outbound transfers from public books when recovering an interrupted shutdown,
+  // strictly bounded at or after the verified insolvency / ENS shutdown boundary.
+  const recovering = !calls.length || Boolean(prior.ens.length || prior.hederaSweeps.length || prior.tokenSweeps.length || prior.baseSweeps.length)
+  const shutdownSince = maxTime(insolvencyBoundary(books, parentHedera, parentEvm), withSkewFloor(ensAt))
+  const reconciled = recovering
+    ? reconcileSweepsFromBooks(books, parentHedera, parentEvm, { since: shutdownSince, hasBase })
+    : { hederaSweep: null, hederaSweeps: [], tokenSweeps: [], baseSweep: null, baseSweeps: [] }
+
+  const hederaSweeps = dedupeTxIds([...prior.hederaSweeps, ...(hedera.hederaSweep ? [hedera.hederaSweep] : []), ...reconciled.hederaSweeps])
+  const hederaSweep = hederaSweeps.at(-1) ?? null
   const tokenSweeps = dedupeTokenSweeps([...prior.tokenSweeps, ...(hedera.tokenSweeps ?? []), ...reconciled.tokenSweeps])
-  const restrictedTokens = hedera.restrictedTokens ?? []
+  const restrictedTokens = dedupeRestricted([...prior.restrictedTokens, ...(hedera.restrictedTokens ?? [])])
 
   let base = {}
   if (hasBase) {
     try {
       base = await sweepBase(agent)
     } catch (e) {
-      // Persist completed or reconciled ENS + Hedera sweep receipts before failing so retries never lose them.
-      if (allEns.length || hederaSweep || tokenSweeps.length) {
-        await appendParent({
-          type: 'sweep',
-          agent: name,
-          partial: true,
-          ens: allEns,
-          hedera_sweep: hederaSweep,
-          ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
-          ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
-        }).catch(() => {})
+      if (allEns.length || hederaSweeps.length || tokenSweeps.length) {
+        await appendPartialBestEffort(appendParent, { agent: name, ens: allEns, hederaSweeps, tokenSweeps, restrictedTokens })
       }
       throw e
     }
   }
 
-  const baseSweep = base.baseSweep ?? prior.baseSweep ?? (hasBase ? reconciled.baseSweep : null) ?? null
-  const statement = {
+  const baseSweeps = dedupeTxIds([...prior.baseSweeps, ...(base.baseSweep ? [base.baseSweep] : []), ...(hasBase ? reconciled.baseSweeps : [])])
+  const baseSweep = baseSweeps.at(-1) ?? null
+
+  // Defer finalization when required operation evidence is still missing or unindexed; legitimately
+  // zero-balance accounts (books balance <= fee reserve / 0) finalize cleanly with null sweeps.
+  const missingEvidence = []
+  if (!allEns.length) missingEvidence.push('ens')
+  if (!hederaSweeps.length && books?.scope?.hedera?.length && bookHbarBalance(books) > HBAR_FEE_RESERVE) {
+    missingEvidence.push('hedera_sweep')
+  }
+  const coveredTokens = new Set([...tokenSweeps.map(t => t.token), ...restrictedTokens.map(t => t.token)])
+  for (const [tokenId, bal] of bookTokenBalances(books)) {
+    if (bal > 0n && !coveredTokens.has(tokenId)) missingEvidence.push(`token_sweep:${tokenId}`)
+  }
+  if (hasBase && !baseSweeps.length && bookBaseBalance(books) > 0n) {
+    missingEvidence.push('base_sweep')
+  }
+  if (missingEvidence.length) {
+    if (hasNovelProgress(prior, { ens: allEns, hederaSweeps, tokenSweeps, baseSweeps, restrictedTokens })) {
+      await appendPartialBestEffort(appendParent, { agent: name, ens: allEns, hederaSweeps, tokenSweeps, baseSweeps, restrictedTokens })
+    }
+    throw new Error(`shutdown evidence pending: missing ${missingEvidence.join(', ')}`)
+  }
+
+  const rawStatement = {
     type: 'shutdown',
+    op_id: shutdownOpId(name, allEns),
     agent: name,
     net_usd: usd(verdict.netUsd),
     loss_limit_usd: usd(verdict.lossLimitUsd),
     ens: allEns,
     hedera_sweep: hederaSweep,
+    ...(hederaSweeps.length > 1 && { hedera_sweeps: hederaSweeps }),
     ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
     ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
     base_sweep: baseSweep,
+    ...(baseSweeps.length > 1 && { base_sweeps: baseSweeps }),
   }
+  const { overflow, statement } = planShutdownEntries(rawStatement, { tokenSweeps, hederaSweeps, baseSweeps })
+
+  for (const chunk of overflow) {
+    await appendParent(chunk)
+  }
+
   try {
     return await appendParent(statement)
   } catch (e) {
-    // Distinguish a lost response after HCS consensus from an actual outage so retries never duplicate shutdown.
-    const latest = await readParentLedger().catch(() => [])
+    // If Mirror Node already indexed this shutdown, return it without rethrowing; otherwise a later
+    // stateless run may republish with the same deterministic op_id (deduplicated logically by consumers).
+    const latest = logicalParentLedger(await readParentLedger().catch(() => []))
     const committed = latest.find(entry => entry.type === 'shutdown' && entry.agent === name)
     if (committed) return committed
-    if (allEns.length || hederaSweep || tokenSweeps.length || baseSweep) {
-      await appendParent({
-        type: 'sweep',
-        agent: name,
-        partial: true,
-        ens: allEns,
-        hedera_sweep: hederaSweep,
-        ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
-        ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
-        ...(baseSweep && { base_sweep: baseSweep }),
-      }).catch(() => {})
+    if (hasNovelProgress(prior, { ens: allEns, hederaSweeps, tokenSweeps, baseSweeps, restrictedTokens })) {
+      await appendPartialBestEffort(appendParent, { agent: name, ens: allEns, hederaSweeps, tokenSweeps, baseSweeps, restrictedTokens })
     }
     throw e
   }
 }
 
 // A shutdown is finished only once its statement is on the parent's ledger; until then each run resumes
-// it (every step checks state first). After that, runs only sweep anything that arrived late.
+// it (every step checks state first). After that, runs sweep anything that arrived late and reconcile
+// any unrecorded post-shutdown transfers from public books.
 export async function runReaper({
   execute = false,
   allowRestricted = false,
@@ -324,7 +702,8 @@ export async function runReaper({
   evmOf = a => fleetEvm[a.key] ?? account(a.key).address,
   booksOf = defaultBooksOf,
   readParentLedger = () => read('parent'),
-  // Submit final shutdown once (no blind fresh-TransactionId retries on getReceipt timeout) so a slow receipt never duplicates it.
+  // Submit shutdown once per invocation (no blind fresh-TransactionId retries on getReceipt timeout);
+  // cross-run deduplication is logical via deterministic op_id and logicalParentLedger().
   appendParent = entry => append(parentLedger, entry, entry.type === 'shutdown' ? 1 : 4),
   ens = defaultEns(),
   sweepHedera = (agent, log, opts) => sweepHederaAccount(agent, log, { allowRestricted, ...opts }),
@@ -333,7 +712,8 @@ export async function runReaper({
   error = console.error,
 } = {}) {
   const parentEntries = await readParentLedger()
-  const shutdownByAgent = new Map(parentEntries.filter(e => e.type === 'shutdown').map(e => [e.agent, e]))
+  const logical = logicalParentLedger(parentEntries)
+  const shutdownByAgent = new Map(logical.filter(e => e.type === 'shutdown').map(e => [e.agent, e]))
   const errors = []
 
   for (const agent of agents) {
@@ -362,8 +742,9 @@ export async function runReaper({
         const stmt = await shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, readParentLedger, evmOf, parentHedera, parentEvm, log })
         log(`${name}: shut down`, stmt)
       } else {
-        // Skip permanently restricted tokens already acknowledged on the shutdown statement so cron runs do not wedge.
-        const skipTokens = new Set((priorShutdown.restricted_tokens ?? []).map(t => t.token))
+        const recorded = recordedReceipts(parentEntries, name)
+        // Skip permanently restricted tokens already acknowledged on the parent ledger so cron runs do not wedge.
+        const skipTokens = new Set(recorded.restrictedTokens.map(t => t.token))
         let hedera = {}
         let hederaErr = null
         try {
@@ -381,17 +762,68 @@ export async function runReaper({
             baseErr = e
           }
         }
-        if (hedera.hederaSweep || hedera.tokenSweeps?.length || hedera.failedTokens?.length || hedera.restrictedTokens?.length || base.baseSweep) {
-          log(`${name}: late sweep`, await appendParent({
-            type: 'sweep',
+
+        // Reconcile any unrecorded post-shutdown sweeps (e.g. after an earlier HCS append outage) without repeating transfers.
+        const initialTxs = new Set(
+          [
+            priorShutdown.hedera_sweep,
+            ...(priorShutdown.hedera_sweeps ?? []),
+            ...(priorShutdown.token_sweeps ?? []).map(t => t.tx),
+            priorShutdown.base_sweep,
+            ...(priorShutdown.base_sweeps ?? []),
+          ]
+            .filter(Boolean)
+            .map(safeNormalizeTxId),
+        )
+        const initialSweepAt = maxTime(
+          ...(books?.rows ?? []).filter(r => initialTxs.has(safeNormalizeTxId(r.tx))).map(r => parseTime(r.time)),
+        )
+        const lateSince = maxTime(insolvencyBoundary(books, parentHedera, parentEvm), initialSweepAt, withSkewFloor(parseTime(priorShutdown.at)))
+        const reconciled = reconcileSweepsFromBooks(books, parentHedera, parentEvm, {
+          since: lateSince,
+          hasBase,
+          excludeHedera: recorded.hedera,
+          excludeTokens: recorded.tokens,
+          excludeBase: recorded.base,
+        })
+
+        const newHederaSweeps = dedupeTxIds([...(hedera.hederaSweep ? [hedera.hederaSweep] : []), ...reconciled.hederaSweeps]).filter(
+          tx => !recorded.hedera.has(safeNormalizeTxId(tx)),
+        )
+        const newTokenSweeps = dedupeTokenSweeps([...(hedera.tokenSweeps ?? []), ...reconciled.tokenSweeps]).filter(
+          t => !recorded.tokens.has(tokenKey(t)),
+        )
+        const newBaseSweeps = dedupeTxIds([...(base.baseSweep ? [base.baseSweep] : []), ...(hasBase ? reconciled.baseSweeps : [])]).filter(
+          tx => !recorded.base.has(safeNormalizeTxId(tx)),
+        )
+        const failedTokens = hedera.failedTokens ?? []
+        const restrictedTokens = hedera.restrictedTokens ?? []
+
+        if (newHederaSweeps.length || newTokenSweeps.length || newBaseSweeps.length || failedTokens.length || restrictedTokens.length) {
+          const sweepEntries = buildSweepEntries({
             agent: name,
-            hedera_sweep: hedera.hederaSweep ?? null,
-            ...(hedera.tokenSweeps?.length && { token_sweeps: hedera.tokenSweeps }),
-            ...(hedera.failedTokens?.length && { failed_tokens: hedera.failedTokens }),
-            ...(hedera.restrictedTokens?.length && { restricted_tokens: hedera.restrictedTokens }),
-            base_sweep: base.baseSweep ?? null,
-          }))
+            partial: false,
+            hederaSweeps: newHederaSweeps,
+            tokenSweeps: newTokenSweeps,
+            baseSweeps: newBaseSweeps,
+            failedTokens,
+            restrictedTokens,
+          })
+          for (const entry of sweepEntries) {
+            log(`${name}: late sweep`, await appendParent(entry))
+          }
+        } else if (!hederaErr && !baseErr) {
+          // If the initial sweep is indexed in books yet books still show sweepable balance while on-chain is drained, wait for indexing.
+          const initialHederaIndexed = !priorShutdown.hedera_sweep || booksHasTx(books, 'hedera:mainnet', priorShutdown.hedera_sweep)
+          const initialBaseIndexed = !priorShutdown.base_sweep || booksHasTx(books, 'eip155:8453', priorShutdown.base_sweep)
+          if (initialHederaIndexed && books?.scope?.hedera?.length && bookHbarBalance(books) > HBAR_FEE_RESERVE) {
+            throw new Error('late sweep evidence pending: Hedera sweep transfer not yet indexed')
+          }
+          if (hasBase && initialBaseIndexed && bookBaseBalance(books) > 0n) {
+            throw new Error('late sweep evidence pending: Base sweep transfer not yet indexed')
+          }
         }
+
         if (hederaErr) throw hederaErr
         if (baseErr) throw baseErr
       }
