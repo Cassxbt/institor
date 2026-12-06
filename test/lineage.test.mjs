@@ -30,8 +30,8 @@ function fakeMirror(world) {
     m = /^\/transactions\?account\.id=([\d.]+)&limit=100$/.exec(path)
     if (m) {
       const w = world[m[1]] ?? {}, txs = []
-      for (let i = 0; i < (w.createsMany ? 30 : 0); i++) txs.push({ transaction_id: `${m[1]}-9-${i}`, name: 'CRYPTOCREATEACCOUNT', transfers: [] })
-      for (let i = 0; i < (w.paysMany ? 12 : 0); i++) txs.push({ transaction_id: `${m[1]}-8-${i}`, name: 'CRYPTOTRANSFER', transfers: [{ account: `0.0.${900000 + i}`, amount: 1 }] })
+      for (let i = 0; i < (w.createsMany ? 30 : 0); i++) txs.push({ transaction_id: `${m[1]}-9-${i}`, name: 'CRYPTOCREATEACCOUNT', result: 'SUCCESS', transfers: [] })
+      for (let i = 0; i < (w.paysMany ? 12 : 0); i++) txs.push({ transaction_id: `${m[1]}-8-${i}`, name: 'CRYPTOTRANSFER', result: 'SUCCESS', transfers: [{ account: `0.0.${900000 + i}`, amount: 1 }] })
       return { transactions: txs }
     }
     throw new Error(`unexpected ${path}`)
@@ -102,4 +102,39 @@ test('a failed lookup is retried on the next call instead of being cached', asyn
   await assert.rejects(l.fundersOf('0.0.6000'))
   fail = false
   assert.deepEqual(await l.fundersOf('0.0.6000'), ['0.0.1319851', '0.0.5000'])
+})
+
+test('a hub whose own funding window cannot be read leaves the payer unverifiable', async () => {
+  const buyer = '0.0.9100'
+  const hub = '0.0.9200'
+  const get = async path => {
+    if (path.startsWith('/accounts/')) return { created_timestamp: '1.000000000' }
+    if (path.startsWith('/contracts/')) return null
+    if (path.startsWith('/transactions?timestamp=')) return { transactions: [{ transaction_id: '0.0.2-1-0' }] }
+    if (path === `/transactions?account.id=${hub}&limit=100`) {
+      return { transactions: Array.from({ length: 12 }, (_, i) => ({ transaction_id: `${hub}-8-${i}`, name: 'CRYPTOTRANSFER', result: 'SUCCESS', transfers: [{ account: `0.0.${900000 + i}`, amount: 1000 }] })) }
+    }
+    if (path.includes('&limit=100') && !path.includes('&order=asc')) return { transactions: [] }
+    if (path.includes(`account.id=${buyer}&order=asc`)) {
+      return { transactions: [{ transaction_id: `${buyer}-2-0`, consensus_timestamp: '1.000000002', result: 'SUCCESS', charged_tx_fee: 0, transfers: [{ account: hub, amount: -100_000 }, { account: buyer, amount: 100_000 }], token_transfers: [] }], links: { next: null } }
+    }
+    if (path.includes(`account.id=${hub}&order=asc`)) {
+      return { transactions: [{ transaction_id: '0.0.2-2-0', consensus_timestamp: '1.000000002', result: 'SUCCESS', charged_tx_fee: 0, transfers: [], token_transfers: [] }], links: { next: `/api/v1/transactions?account.id=${hub}&order=asc&limit=100&page=next` } }
+    }
+    throw new Error(`unexpected ${path}`)
+  }
+  const t = await createLineage(get).trace(buyer, roots)
+  assert.equal(t.related, false)
+  assert.equal(t.unverifiable, true)
+})
+
+test('failed transactions do not count toward hub detection', async () => {
+  const fakeHub = '0.0.9300'
+  const get = async path => {
+    if (path === `/transactions?account.id=${fakeHub}&limit=100`) {
+      return { transactions: Array.from({ length: 15 }, (_, i) => ({ transaction_id: `${fakeHub}-8-${i}`, name: 'CRYPTOTRANSFER', result: 'INSUFFICIENT_PAYER_BALANCE', transfers: [{ account: `0.0.${900000 + i}`, amount: 1000 }] })) }
+    }
+    throw new Error(`unexpected ${path}`)
+  }
+  assert.equal(await createLineage(get).isHub(fakeHub), false)
 })

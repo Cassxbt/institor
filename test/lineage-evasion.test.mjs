@@ -42,8 +42,8 @@ function fakeMirror(world) {
     m = /^\/transactions\?account\.id=([\d.]+)&limit=100$/.exec(path)
     if (m) {
       const w = world[m[1]] ?? {}, txs = []
-      for (let i = 0; i < (w.createsMany ? 30 : 0); i++) txs.push({ transaction_id: `${m[1]}-9-${i}`, name: 'CRYPTOCREATEACCOUNT', transfers: [] })
-      for (let i = 0; i < (w.paysMany ? 12 : 0); i++) txs.push({ transaction_id: `${m[1]}-8-${i}`, name: 'CRYPTOTRANSFER', transfers: [{ account: `0.0.${900000 + i}`, amount: 1 }] })
+      for (let i = 0; i < (w.createsMany ? 30 : 0); i++) txs.push({ transaction_id: `${m[1]}-9-${i}`, name: 'CRYPTOCREATEACCOUNT', result: 'SUCCESS', transfers: [] })
+      for (let i = 0; i < (w.paysMany ? 12 : 0); i++) txs.push({ transaction_id: `${m[1]}-8-${i}`, name: 'CRYPTOTRANSFER', result: 'SUCCESS', transfers: [{ account: `0.0.${900000 + i}`, amount: 1 }] })
       return { transactions: txs }
     }
     throw new Error(`unexpected ${path}`)

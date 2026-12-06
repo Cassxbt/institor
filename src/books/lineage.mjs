@@ -122,7 +122,7 @@ export function createLineage(get) {
     let creations = 0
     const recipients = new Set()
     for (const tx of page?.transactions ?? []) {
-      if (payerOf(tx) !== id) continue
+      if (tx.result !== 'SUCCESS' || payerOf(tx) !== id) continue
       if (tx.name === 'CRYPTOCREATEACCOUNT') creations++
       for (const t of [...(tx.transfers ?? []), ...(tx.token_transfers ?? [])])
         if (t.amount > 0 && t.account !== id && !isSystem(t.account)) recipients.add(t.account)
@@ -156,9 +156,12 @@ export function createLineage(get) {
       const hubFlags = await Promise.all(fresh.map(isHub))
       const hubbed = fresh.filter((_, i) => hubFlags[i])
       hubs.push(...hubbed)
-      const behind = await Promise.all(hubbed.map(async h => [h, (await fundingOf(h)).all.find(a => roots.has(a))]))
-      const peek = behind.find(([, f]) => f)
-      if (peek) return found(peek[0], peek[1])
+      const behind = await Promise.all(hubbed.map(async h => [h, await fundingOf(h)]))
+      for (const [h, hf] of behind) {
+        const hit = hf.all.find(a => roots.has(a))
+        if (hit) return found(h, hit)
+      }
+      if (behind.some(([, hf]) => !hf.complete)) unverifiable = true
       frontier = fresh.filter((_, i) => !hubFlags[i])
     }
     return { related: false, path: [id], hubs, ...(unverifiable && { unverifiable: true }) }
