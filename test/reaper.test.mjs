@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeFunctionData } from 'viem'
-import { runReaper, sweepHederaAccount } from '../scripts/reaper.mjs'
+import { runReaper, sweepHederaAccount, reconcileSweepsFromBooks } from '../scripts/reaper.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 
 const PARENT_HEDERA = '0.0.10977549'
@@ -266,4 +266,214 @@ test('rerun after Hedera sweep failure preserves ENS multicall tx and partial HT
   assert.deepEqual(shutdown.ens, ['0xens1'])
   assert.equal(shutdown.hedera_sweep, '0.0.9990001@1796523002.000000001')
   assert.deepEqual(shutdown.token_sweeps, [{ token: '0.0.456858', amount: '5000', tx: '0.0.9990001@1796523000.000000001' }])
+})
+
+test('failed HTS transfer keeps shutdown incomplete, reserves attempt and retry fees, preserves earlier receipts, and succeeds on retry', async () => {
+  const ens = fakeEns()
+  const parentEntries = []
+  let associated = false
+  let sweptHbar = 0n
+  let firstTokenDone = false
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const insolventBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+
+  const runOnce = () => runReaper({
+    execute: true,
+    agents: [agent],
+    parentHedera: PARENT_HEDERA,
+    parentEvm: PARENT_EVM,
+    evmOf: () => CANARY_EVM,
+    booksOf: async () => insolventBooks,
+    readParentLedger: async () => [...parentEntries],
+    appendParent: async entry => (parentEntries.push(entry), entry),
+    ens,
+    sweepHedera: (a, log) => sweepHederaAccount(a, log, {
+      accountId: '0.0.9990001',
+      parentAccountId: PARENT_HEDERA,
+      mirrorGet: async p => {
+        if (p.includes('/tokens')) {
+          return {
+            tokens: [
+              ...(firstTokenDone ? [] : [{ token_id: '0.0.111111', balance: 100 }]),
+              ...(associated ? [{ token_id: '0.0.456858', balance: 5000 }] : [{ token_id: '0.0.456858', balance: 5000 }]),
+            ],
+          }
+        }
+        return { balance: { balance: firstTokenDone ? 7_000_000 : 20_000_000 } }
+      },
+      openClient: () => ({ close() {} }),
+      sendTokenTransfer: async (_c, tokenId) => {
+        if (tokenId === '0.0.111111') {
+          firstTokenDone = true
+          return '0.0.9990001@1796524000.000000001'
+        }
+        if (!associated) throw new Error('TOKEN_NOT_ASSOCIATED_TO_ACCOUNT')
+        return '0.0.9990001@1796524002.000000001'
+      },
+      sendHbarTransfer: async (_c, amt) => {
+        sweptHbar = amt
+        return firstTokenDone && associated ? '0.0.9990001@1796524003.000000001' : '0.0.9990001@1796524001.000000001'
+      },
+    }),
+    sweepBase: async () => ({}),
+    log: () => {},
+    error: () => {},
+  })
+
+  // First run: token 1 succeeds, token 2 fails (unassociated) -> shutdown MUST stay incomplete and reserve attempt + retry fees!
+  const first = await runOnce()
+  assert.equal(first.errors.length, 1)
+  assert.equal(parentEntries.some(e => e.type === 'shutdown'), false)
+  // 20_000_000 - 1_000_000 (base) - 2*3_000_000 (2 attempts) - 1*3_000_000 (1 recoverable retry) = 10_000_000
+  assert.equal(sweptHbar, 10_000_000n)
+  const partial = parentEntries.find(e => e.type === 'sweep' && e.partial)
+  assert.ok(partial)
+  assert.deepEqual(partial.ens, ['0xens1'])
+  assert.equal(partial.token_sweeps.length, 1)
+  assert.equal(partial.failed_tokens[0].token, '0.0.456858')
+  assert.equal(partial.failed_tokens[0].recoverable, true)
+
+  // Parent associates token 2 -> retry sweeps token 2 + remaining HBAR and finalizes with BOTH token receipts and original ENS tx.
+  associated = true
+  const second = await runOnce()
+  assert.equal(second.errors.length, 0)
+  const stmt = parentEntries.find(e => e.type === 'shutdown')
+  assert.ok(stmt)
+  assert.deepEqual(stmt.ens, ['0xens1'])
+  assert.equal(stmt.token_sweeps.length, 2)
+})
+
+test('permanently untransferable token blocks default shutdown and records restricted_tokens only when explicitly allowed', async () => {
+  const ens = fakeEns()
+  const parentEntries = []
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const insolventBooks = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+  const makeSweep = allowRestricted => (a, log) => sweepHederaAccount(a, log, {
+    accountId: '0.0.9990001',
+    parentAccountId: PARENT_HEDERA,
+    allowRestricted,
+    mirrorGet: async p => (p.includes('/tokens') ? { tokens: [{ token_id: '0.0.777777', balance: 1 }] } : { balance: { balance: 10_000_000 } }),
+    openClient: () => ({ close() {} }),
+    sendTokenTransfer: async () => { throw new Error('ACCOUNT_FROZEN_FOR_TOKEN') },
+    sendHbarTransfer: async () => '0.0.9990001@1796525000.000000001',
+  })
+
+  const blocked = await runReaper({
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => insolventBooks, readParentLedger: async () => [...parentEntries],
+    appendParent: async e => (parentEntries.push(e), e), ens, sweepHedera: makeSweep(false), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(blocked.errors.length, 1)
+  assert.equal(parentEntries.some(e => e.type === 'shutdown'), false)
+
+  const allowed = await runReaper({
+    execute: true, allowRestricted: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => insolventBooks, readParentLedger: async () => [...parentEntries],
+    appendParent: async e => (parentEntries.push(e), e), ens, sweepHedera: makeSweep(true), sweepBase: async () => ({}), log: () => {}, error: () => {},
+  })
+  assert.equal(allowed.errors.length, 0)
+  const stmt = parentEntries.find(e => e.type === 'shutdown')
+  assert.ok(stmt)
+  assert.equal(stmt.restricted_tokens[0].token, '0.0.777777')
+  assert.equal(stmt.restricted_tokens[0].recoverable, false)
+})
+
+test('final HCS outage preserves ENS and sweep receipts via partial fallback AND via public-chain reconciliation on total outage', async () => {
+  // Case 1: shutdown write fails while fallback partial write succeeds (in-process retry).
+  const ens1 = fakeEns()
+  const entries1 = []
+  let drained1 = false
+  let failedOnce = false
+  const agent = { key: 'canary', label: 'canary', test: true }
+  const books1 = {
+    scope: { hedera: ['0.0.9990001'], base: [] },
+    rows: [
+      { chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, amount: 700_000_000n, usd: 0.35, tx: 'seed', time: '10' },
+      { chain: 'hedera:mainnet', kind: 'cost', counterparty: '0.0.10976418', amount: -100_000_000n, usd: -0.05, tx: 'spend', time: '20' },
+    ],
+    totals: { revenueUsd: 0, costUsd: 0.05, netUsd: -0.05 },
+  }
+  const deps1 = {
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => books1, readParentLedger: async () => [...entries1],
+    appendParent: async e => {
+      if (e.type === 'shutdown' && !failedOnce) { failedOnce = true; throw new Error('HCS unavailable') }
+      entries1.push(e); return e
+    },
+    ens: ens1,
+    sweepHedera: async () => (drained1 ? {} : ((drained1 = true), { hederaSweep: 'actual-hbar-receipt' })),
+    sweepBase: async () => ({}), log: () => {}, error: () => {},
+  }
+  assert.equal((await runReaper(deps1)).errors.length, 1)
+  assert.equal((await runReaper(deps1)).errors.length, 0)
+  const stmt1 = entries1.find(e => e.type === 'shutdown')
+  assert.deepEqual(stmt1.ens, ['0xens1'])
+  assert.equal(stmt1.hedera_sweep, 'actual-hbar-receipt')
+  assert.equal(ens1.multicalls.length, 1)
+
+  // Case 2: TOTAL HCS outage on Run 1 (both shutdown and partial fail) -> fresh restart reconciles from public chain logs + books!
+  const ens2 = fakeEns()
+  ens2.findShutdownTxs = async () => ['0xens1']
+  const entries2 = []
+  let hcsDown = true
+  let drained2 = false
+  const booksWithSweep = () => ({
+    ...books1,
+    rows: [
+      ...books1.rows,
+      ...(drained2 ? [{ chain: 'hedera:mainnet', kind: 'intercompany', counterparty: PARENT_HEDERA, asset: 'HBAR', amount: -600_000_000n, usd: -0.30, tx: 'reconciled-hbar-tx', time: '30' }] : []),
+    ],
+  })
+  const deps2 = {
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => booksWithSweep(), readParentLedger: async () => [...entries2],
+    appendParent: async e => {
+      if (hcsDown && (e.type === 'shutdown' || e.type === 'sweep')) throw new Error('HCS totally unreachable')
+      entries2.push(e); return e
+    },
+    ens: ens2,
+    sweepHedera: async () => (drained2 ? {} : ((drained2 = true), { hederaSweep: 'reconciled-hbar-tx' })),
+    sweepBase: async () => ({}), log: () => {}, error: () => {},
+  }
+  assert.equal((await runReaper(deps2)).errors.length, 1)
+  assert.equal(entries2.filter(e => e.type === 'sweep' || e.type === 'shutdown').length, 0)
+  hcsDown = false
+  assert.equal((await runReaper(deps2)).errors.length, 0)
+  const stmt2 = entries2.find(e => e.type === 'shutdown')
+  assert.deepEqual(stmt2.ens, ['0xens1'])
+  assert.equal(stmt2.hedera_sweep, 'reconciled-hbar-tx')
+  assert.equal(reconcileSweepsFromBooks(booksWithSweep(), PARENT_HEDERA, PARENT_EVM).hederaSweep, 'reconciled-hbar-tx')
+
+  // Case 3: Lost response AFTER consensus committed shutdown -> treated as committed, never duplicated!
+  const ens3 = fakeEns()
+  const entries3 = []
+  let lostOnce = false
+  const deps3 = {
+    execute: true, agents: [agent], parentHedera: PARENT_HEDERA, parentEvm: PARENT_EVM, evmOf: () => CANARY_EVM,
+    booksOf: async () => books1, readParentLedger: async () => [...entries3],
+    appendParent: async e => {
+      entries3.push(e)
+      if (e.type === 'shutdown' && !lostOnce) { lostOnce = true; throw new Error('receipt timeout after consensus') }
+      return e
+    },
+    ens: ens3,
+    sweepHedera: async () => ({ hederaSweep: 'tx-consensus' }),
+    sweepBase: async () => ({}), log: () => {}, error: () => {},
+  }
+  assert.equal((await runReaper(deps3)).errors.length, 0)
+  assert.equal(entries3.filter(e => e.type === 'shutdown').length, 1)
 })

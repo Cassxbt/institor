@@ -5,7 +5,7 @@
 // clear endpoints), sweep Hedera HBAR + HTS tokens and Base USDC (when in scope) to the parent, then
 // post the final statement. Partial sweeps are recorded so retries resume without losing tx ids.
 import { pathToFileURL } from 'node:url'
-import { createPublicClient, createWalletClient, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
+import { createPublicClient, createWalletClient, decodeAbiParameters, encodeFunctionData, http, keccak256, stringToHex } from 'viem'
 import { sepolia } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { Hbar, TransferTransaction } from '@hashgraph/sdk'
@@ -22,6 +22,10 @@ const parentLedger = { key: fleet.parent.key, label: 'parent' }
 const ENDPOINT_KEYS = ['agent-endpoint[x402]', 'agent-endpoint[web]']
 const HBAR_FEE_RESERVE = 1_000_000n
 const HTS_SWEEP_FEE_RESERVE = 3_000_000n
+const TEXT_CHANGED_TOPIC = '0x14cf4389d9a790cb32a054e033d7e3d3b78119dee4fea3c0983aac1db3f54015'
+const STATUS_RESOURCE_HEX = keccak256(stringToHex('agent-status'))
+const ENS_LOG_LOOKBACK_BLOCKS = 10_000n
+const PERMANENT_TOKEN_ERRORS = /\b(ACCOUNT_FROZEN_FOR_TOKEN|ACCOUNT_KYC_NOT_GRANTED_FOR_TOKEN|TOKEN_WAS_DELETED|TOKEN_IS_PAUSED|ACCOUNT_DELETED)\b/i
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
 const dedupeTokenSweeps = list => [...new Map(list.map(t => [t.tx, t])).values()]
 
@@ -31,6 +35,20 @@ function defaultEns() {
     getResolver: name => client.getEnsResolver({ name: normalize(name) }),
     readRoles: (resolver, resource, addr) => client.readContract({ address: resolver, abi: resolverAbi, functionName: 'roles', args: [resource, addr] }),
     readText: (name, key) => client.getEnsText({ name: normalize(name), key }),
+    findShutdownTxs: async resolver => {
+      const head = await client.getBlockNumber()
+      const fromBlock = head > ENS_LOG_LOOKBACK_BLOCKS ? head - ENS_LOG_LOOKBACK_BLOCKS : 0n
+      const logs = await client.getLogs({ address: resolver, fromBlock, toBlock: head })
+      const txs = []
+      for (const l of logs) {
+        if (l.topics[0] !== TEXT_CHANGED_TOPIC || l.topics[2] !== STATUS_RESOURCE_HEX) continue
+        try {
+          const [key, value] = decodeAbiParameters([{ type: 'string' }, { type: 'string' }], l.data)
+          if (key === 'agent-status' && value === 'insolvent') txs.push(l.transactionHash)
+        } catch {}
+      }
+      return [...new Set(txs)]
+    },
     sendMulticall: async (resolver, calls) => {
       const parent = account(fleet.parent.key)
       const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 10_000, retryCount: 2 }), account: parent })
@@ -40,6 +58,23 @@ function defaultEns() {
       return hash
     },
   }
+}
+
+// Reconstructs outbound sweep receipts from already-loaded public chain rows when a prior run
+// lost its HCS checkpoint during an outage.
+export function reconcileSweepsFromBooks(books, parentHedera, parentEvm) {
+  const rows = books?.rows ?? []
+  const hederaOut = rows.filter(r => r.chain === 'hedera:mainnet' && r.kind === 'intercompany' && r.counterparty === parentHedera && BigInt(r.amount) < 0n)
+  const hbarRow = hederaOut.filter(r => r.asset === 'HBAR').at(-1)
+  const tokenSweeps = dedupeTokenSweeps(
+    hederaOut
+      .filter(r => r.asset !== 'HBAR')
+      .map(r => ({ token: r.asset, amount: (-BigInt(r.amount)).toString(), tx: r.tx })),
+  )
+  const baseRow = parentEvm
+    ? rows.filter(r => r.chain === 'eip155:8453' && r.kind === 'intercompany' && r.counterparty?.toLowerCase() === parentEvm.toLowerCase() && BigInt(r.amount) < 0n).at(-1)
+    : null
+  return { hederaSweep: hbarRow?.tx ?? null, tokenSweeps, baseSweep: baseRow?.tx ?? null }
 }
 
 // Reads balances via Mirror Node (AccountBalanceQuery returns BUSY on consensus v0.77+ and omits HTS tokens)
@@ -54,6 +89,7 @@ export async function sweepHederaAccount(
     openClient = () => hederaClient(agent.key),
     sendTokenTransfer,
     sendHbarTransfer,
+    allowRestricted = false,
   } = {},
 ) {
   if (!accountId) return {}
@@ -75,10 +111,13 @@ export async function sweepHederaAccount(
   if (!tokens.length && hbarTinybars <= HBAR_FEE_RESERVE) return {}
 
   const record = {}
+  const failedTokens = []
+  let attemptedTokens = 0
   const c = openClient()
   try {
     const tokenSweeps = []
     for (const { tokenId, balance } of tokens) {
+      attemptedTokens++
       try {
         const txId = sendTokenTransfer
           ? await sendTokenTransfer(c, tokenId, balance)
@@ -92,12 +131,16 @@ export async function sweepHederaAccount(
             })()
         tokenSweeps.push({ token: tokenId, amount: balance.toString(), tx: txId })
       } catch (e) {
-        log(`  HTS sweep skipped for ${tokenId}: ${e.message}`)
+        const recoverable = !PERMANENT_TOKEN_ERRORS.test(e.message)
+        failedTokens.push({ token: tokenId, amount: balance.toString(), reason: e.message, recoverable })
+        log(`  HTS sweep failed for ${tokenId} (${recoverable ? 'recoverable' : 'restricted'}): ${e.message}`)
       }
     }
     if (tokenSweeps.length) record.tokenSweeps = tokenSweeps
 
-    const reserve = HBAR_FEE_RESERVE + BigInt(tokenSweeps.length) * HTS_SWEEP_FEE_RESERVE
+    // Reserve fees for every attempted token tx plus retry gas for recoverable failures so retries stay funded.
+    const retryReserve = BigInt(failedTokens.filter(t => t.recoverable).length) * HTS_SWEEP_FEE_RESERVE
+    const reserve = HBAR_FEE_RESERVE + BigInt(attemptedTokens) * HTS_SWEEP_FEE_RESERVE + retryReserve
     const amount = hbarTinybars - reserve
     if (amount > 0n) {
       try {
@@ -112,12 +155,21 @@ export async function sweepHederaAccount(
               return tx.transactionId.toString()
             })()
       } catch (e) {
-        e.partialHedera = record
+        e.partialHedera = { ...record, ...(failedTokens.length && { failedTokens }) }
         throw e
       }
     }
   } finally {
     c.close()
+  }
+
+  if (failedTokens.length) {
+    if (allowRestricted && failedTokens.every(t => !t.recoverable)) {
+      return { ...record, restrictedTokens: failedTokens }
+    }
+    const err = new Error(`HTS sweep incomplete: ${failedTokens.map(t => `${t.token} (${t.reason})`).join(', ')}`)
+    err.partialHedera = { ...record, failedTokens }
+    throw err
   }
   return record
 }
@@ -142,7 +194,7 @@ function priorProgress(parentEntries, name) {
   return { ens, hederaSweep, tokenSweeps, baseSweep }
 }
 
-async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf, log }) {
+async function shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, readParentLedger, evmOf, parentHedera, parentEvm, log }) {
   const name = `${agent.label}.${fleet.parent.name}`
   const agentEvm = evmOf(agent)
   const resolver = await ens.getResolver(name)
@@ -164,29 +216,38 @@ async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHede
 
   let ensTx = null
   if (calls.length) ensTx = await ens.sendMulticall(resolver, calls)
-  const allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
+  let allEns = [...new Set([...prior.ens, ...(ensTx ? [ensTx] : [])])]
+  if (!calls.length && !allEns.length && ens.findShutdownTxs) {
+    const found = await ens.findShutdownTxs(resolver).catch(() => [])
+    allEns = [...new Set([...allEns, ...found])]
+  }
 
   let hedera
   try {
     hedera = await sweepHedera(agent, log)
   } catch (e) {
-    // Persist ENS multicall and any completed HTS sweeps before failing so retries never drop them.
+    // Persist ENS multicall, completed sweeps, and explicit failed tokens before failing so retries never lose them.
     const partialTokens = dedupeTokenSweeps([...prior.tokenSweeps, ...(e.partialHedera?.tokenSweeps ?? [])])
-    if (ensTx || e.partialHedera?.tokenSweeps?.length) {
+    const partialHbar = e.partialHedera?.hederaSweep ?? prior.hederaSweep ?? null
+    const failedTokens = e.partialHedera?.failedTokens ?? []
+    if (ensTx || e.partialHedera?.hederaSweep || e.partialHedera?.tokenSweeps?.length || failedTokens.length) {
       await appendParent({
         type: 'sweep',
         agent: name,
         partial: true,
         ens: allEns,
-        hedera_sweep: prior.hederaSweep ?? null,
+        hedera_sweep: partialHbar,
         ...(partialTokens.length && { token_sweeps: partialTokens }),
-      })
+        ...(failedTokens.length && { failed_tokens: failedTokens }),
+      }).catch(() => {})
     }
     throw e
   }
 
-  const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? null
-  const tokenSweeps = dedupeTokenSweeps([...prior.tokenSweeps, ...(hedera.tokenSweeps ?? [])])
+  const reconciled = reconcileSweepsFromBooks(books, parentHedera, parentEvm)
+  const hederaSweep = hedera.hederaSweep ?? prior.hederaSweep ?? reconciled.hederaSweep ?? null
+  const tokenSweeps = dedupeTokenSweeps([...prior.tokenSweeps, ...(hedera.tokenSweeps ?? []), ...reconciled.tokenSweeps])
+  const restrictedTokens = hedera.restrictedTokens ?? []
 
   let base = {}
   if (hasBase) {
@@ -202,14 +263,15 @@ async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHede
           ens: allEns,
           hedera_sweep: hederaSweep,
           ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
-        })
+          ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
+        }).catch(() => {})
       }
       throw e
     }
   }
 
-  const baseSweep = base.baseSweep ?? prior.baseSweep ?? null
-  return appendParent({
+  const baseSweep = base.baseSweep ?? prior.baseSweep ?? (hasBase ? reconciled.baseSweep : null) ?? null
+  const statement = {
     type: 'shutdown',
     agent: name,
     net_usd: usd(verdict.netUsd),
@@ -217,14 +279,37 @@ async function shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHede
     ens: allEns,
     hedera_sweep: hederaSweep,
     ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
+    ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
     base_sweep: baseSweep,
-  })
+  }
+  try {
+    return await appendParent(statement)
+  } catch (e) {
+    // Distinguish a lost response after HCS consensus from an actual outage so retries never duplicate shutdown.
+    const latest = await readParentLedger().catch(() => [])
+    const committed = latest.find(entry => entry.type === 'shutdown' && entry.agent === name)
+    if (committed) return committed
+    if (allEns.length || hederaSweep || tokenSweeps.length || baseSweep) {
+      await appendParent({
+        type: 'sweep',
+        agent: name,
+        partial: true,
+        ens: allEns,
+        hedera_sweep: hederaSweep,
+        ...(tokenSweeps.length && { token_sweeps: tokenSweeps }),
+        ...(restrictedTokens.length && { restricted_tokens: restrictedTokens }),
+        ...(baseSweep && { base_sweep: baseSweep }),
+      }).catch(() => {})
+    }
+    throw e
+  }
 }
 
 // A shutdown is finished only once its statement is on the parent's ledger; until then each run resumes
 // it (every step checks state first). After that, runs only sweep anything that arrived late.
 export async function runReaper({
   execute = false,
+  allowRestricted = false,
   agents = [...fleet.agents, ...activeTestAgents()],
   parentHedera = accounts[fleet.parent.key],
   parentEvm = fleetEvm.parent,
@@ -233,7 +318,7 @@ export async function runReaper({
   readParentLedger = () => read('parent'),
   appendParent = entry => append(parentLedger, entry),
   ens = defaultEns(),
-  sweepHedera = sweepHederaAccount,
+  sweepHedera = (agent, log) => sweepHederaAccount(agent, log, { allowRestricted }),
   sweepBase = defaultSweepBase,
   log = console.log,
   error = console.error,
@@ -264,7 +349,7 @@ export async function runReaper({
       if (verdict.status !== 'insolvent' && status !== 'insolvent') continue
 
       if (!finished.has(name)) {
-        const stmt = await shutdown(agent, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, evmOf, log })
+        const stmt = await shutdown(agent, books, verdict, hasBase, parentEntries, { ens, sweepHedera, sweepBase, appendParent, readParentLedger, evmOf, parentHedera, parentEvm, log })
         log(`${name}: shut down`, stmt)
       } else {
         const hedera = await sweepHedera(agent, log)
@@ -290,6 +375,7 @@ export async function runReaper({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const execute = process.argv.includes('--execute') || process.argv.includes('--send')
-  const { errors } = await runReaper({ execute })
+  const allowRestricted = process.argv.includes('--allow-restricted')
+  const { errors } = await runReaper({ execute, allowRestricted })
   if (errors.length) process.exitCode = 1
 }
