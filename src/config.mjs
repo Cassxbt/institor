@@ -1,5 +1,6 @@
 import { privateKeyToAccount } from 'viem/accounts'
 import { keyOf } from './keys.mjs'
+import { canaryDeployment } from './canary-deployment.mjs'
 
 export const SERVICE_URL = process.env.SERVICE_URL ?? 'https://institor-inky.vercel.app'
 
@@ -20,6 +21,7 @@ export const hederaAccounts = {
   parent: '0.0.10977549',
   'agent-a': '0.0.10977550',
   'agent-b': '0.0.10977857',
+  ...(canaryDeployment?.hedera && { canary: canaryDeployment.hedera }),
 }
 
 // Public addresses of the fleet, so the verifier runs from a clone without any keys.
@@ -27,6 +29,7 @@ export const fleetEvm = {
   parent: '0xba9471bd0ead852afd9c573f656645df24c1f46a',
   'agent-a': '0xb4a6d6d913f7aed77b1810478f860adcdfece3be',
   'agent-b': '0x690932b5ec8c7a6078e3d106a1f90d3742b0b788',
+  ...(canaryDeployment?.evm && { canary: canaryDeployment.evm.toLowerCase() }),
 }
 
 export const builderWallets = { hedera: ['0.0.10977535'], evm: ['0xaf8d76bc8f7293e579f319e4d4fd751ce324a6a9'] }
@@ -48,6 +51,12 @@ export const fleet = {
     { key: 'agent-a', label: 'scout', resolverVersion: 1n },
     { key: 'agent-b', label: 'censor', resolverVersion: 2n },
   ],
+  test: [
+    { key: 'canary', label: 'canary', resolverVersion: 3n, test: true },
+  ],
 }
+
+export const allAgents = () => [...fleet.agents, ...fleet.test]
+export const activeTestAgents = () => fleet.test.filter(a => Boolean(hederaAccounts[a.key] && fleetEvm[a.key]))
 
 export const account = role => privateKeyToAccount(keyOf(role).privateKey)

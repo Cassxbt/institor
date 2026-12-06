@@ -1,10 +1,11 @@
 import { TopicMessageSubmitTransaction } from '@hashgraph/sdk'
 import { client, mirror } from './hedera.mjs'
+import { canaryDeployment } from './canary-deployment.mjs'
 
 import deployment from '../deployments/hedera.json' with { type: 'json' }
 
 const { ledgers } = deployment
-export const ledgerOf = label => ledgers[label]
+export const ledgerOf = label => (label === 'canary' ? canaryDeployment?.ledger : ledgers[label])
 
 // Writes from one account go out one at a time, in order: a sale and its inference cost never race,
 // and a slow consensus round (writes take up to ~13 s) cannot reorder them.

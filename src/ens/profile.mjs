@@ -17,16 +17,14 @@ export const setAddressCall = setAddress
 export const textCalls = (name, texts) => Object.entries(texts).map(([k, v]) => setText(name, k, v))
 
 // Payment addresses on Ethereum, Base and Hedera share one key; ENSIP-28 lists the same key as an
-// owned account on Base and Hedera with its own signed consent, so the books have a provable scope.
-export async function agentCalls({ name, signer, texts, consentDays = 60 }) {
+// owned account on each active chain with its own signed consent, so the books have a provable scope.
+export async function agentCalls({ name, signer, texts, consentDays = 60, owned = [chains.hedera, chains.base] }) {
   const node = namehash(name)
   const expiresAt = BigInt(Math.floor(Date.now() / 1000) + consentDays * 86400)
-  const owned = [chains.hedera, chains.base]
   const calls = [
     ...textCalls(name, texts),
     setAddress(name, 60n, signer.address),
-    setAddress(name, evmCoinType(chains.base), signer.address),
-    setAddress(name, evmCoinType(chains.hedera), signer.address),
+    ...owned.map(chainId => setAddress(name, evmCoinType(chainId), signer.address)),
     setData(name, 'payment-preference', paymentPreference([[chains.hedera]])),
     setData(name, 'accounts-chains', encodeAbiParameters(owned.map(() => ({ type: 'uint256' })), owned.map(BigInt))),
   ]
