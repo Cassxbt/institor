@@ -178,6 +178,9 @@ const preview = ttlCache(15 * MINUTE, 1)
 app.get('/api/market', async c => json(c, { ...(await preview('market', () => scoutRead())), preview: 'up to 15 minutes old; the paid read is fresh' }))
 
 const SPEC = readFileSync(new URL('../docs/SPEC.md', import.meta.url))
+// The function owns every route on Vercel, including the root, so it serves the home page itself.
+const HOME = readFileSync(new URL('../public/index.html', import.meta.url))
+app.get('/', c => c.body(HOME, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' }))
 app.get('/api/spec', c => c.body(SPEC, 200, { 'content-type': 'text/markdown; charset=utf-8' }))
 
 app.get('/api', c =>
