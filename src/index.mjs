@@ -221,6 +221,7 @@ export function createApp({
   ledgerTimeoutMs = LEDGER_TIMEOUT_MS,
   runService = (s, c, agent) => s.run(c, agent),
   readMarket = () => scoutRead(),
+  readBooks = booksOf,
   keepAlive = waitUntil,
   canaryAccount = accounts.canary,
   canaryEvm = fleetEvm.canary,
@@ -328,8 +329,10 @@ export function createApp({
     const label = c.req.param('label')
     if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
     return json(c, await publicCache(`books:${label}`, async () => {
-      const books = await booksOf(label)
-      return { ...books, ...(testLabels.has(label) && { test: true }), verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at: new Date().toISOString() }
+      // Stamp before reading chains so /proof filters both rows and ledger entries at or before the snapshot start.
+      const at = new Date().toISOString()
+      const books = await readBooks(label)
+      return { ...books, ...(testLabels.has(label) && { test: true }), verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at }
     }))
   })
 

@@ -43,10 +43,15 @@ async function ledgerOf(topic) {
       try {
         entries.push({ ...JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m.message), c => c.charCodeAt(0)))), sequence: m.sequence_number, at: m.consensus_timestamp })
       } catch {
-        entries.push({ type: 'malformed', sequence: m.sequence_number })
+        entries.push({ type: 'malformed', sequence: m.sequence_number, at: m.consensus_timestamp })
       }
     }
   return entries
+}
+
+// Excludes HCS entries consensus-stamped after the server's snapshot, so a sale landing mid-refresh cannot flip a prior payment's verdict.
+export function ledgerAsOf(entries, asOf) {
+  return entries.filter(e => e.at == null || Number(e.at) <= asOf)
 }
 
 const close = (a, b) => Math.abs(a - b) < 1e-9
@@ -62,9 +67,22 @@ function differences(mine, theirs) {
 const usd = x => `${x < 0 ? "−" : ""}$${Math.abs(x).toFixed(6)}`
 
 // onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
-export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
-  const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
-  const baseClient = createPublicClient({ chain: base, transport: http(BASE_RPC) })
+export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {}) {
+  const ens = deps.ens ?? createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+  const baseClient = deps.baseClient ?? createPublicClient({ chain: base, transport: http(BASE_RPC) })
+  const mirrorGet = deps.get ?? get
+  const mirrorPages = deps.pages ?? (async path => {
+    const out = []
+    while (path) {
+      const page = await mirrorGet(path)
+      out.push(page)
+      path = page?.links?.next?.replace('/api/v1', '') ?? null
+    }
+    return out
+  })
+  const readOwned = deps.ownedAccounts ?? ownedAccounts
+  const readLedger = deps.ledgerOf ?? ledgerOf
+  const readUsdcTransfers = deps.usdcTransfers ?? usdcTransfers
   const name = `${label}.${fleet.parent.name}`
   const check = async (id, title, fn) => {
     onCheck(id, { title, verdict: 'running' })
@@ -80,30 +98,39 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
 
   let scope
   await check('scope', `${name} lists its accounts on ENS (ENSIP-28)`, async () => {
-    const [h, b] = await Promise.all([ownedAccounts(ens, name, chains.hedera), ownedAccounts(ens, name, chains.base)])
+    const [h, b] = await Promise.all([readOwned(ens, name, chains.hedera), readOwned(ens, name, chains.base)])
     const hedera = []
-    for (const { account, verified } of h) if (verified) hedera.push((await get(`/accounts/${account}?transactions=false`)).account)
+    for (const { account, verified } of h) {
+      if (!verified) continue
+      const id = (await mirrorGet(`/accounts/${account}?transactions=false`))?.account
+      if (id) hedera.push(id)
+    }
     scope = { hedera, base: b.filter(a => a.verified).map(a => a.account) }
     const same = JSON.stringify(scope.hedera) === JSON.stringify(claim.scope.hedera) && scope.base.map(a => a.toLowerCase()).join() === claim.scope.base.map(a => a.toLowerCase()).join()
     return { verdict: same && scope.hedera.length ? VERDICTS.ok : VERDICTS.bad, detail: `consent signatures verified in this browser: Hedera ${scope.hedera.join(', ') || 'none'}; Base ${scope.base.join(', ') || 'none'}` }
   })
   if (!scope) return
 
+  const asOf = Date.parse(claim.at) / 1000
   const roots = new Set([...Object.values(hederaAccounts), ...builderWallets.hedera])
   const evmRoots = new Set([...Object.values(fleetEvm), ...builderWallets.evm])
-  const ledger = await ledgerOf(ledgerTopic)
+  let ledgerPromise
+  // Loaded inside check() so a mirror-node error reports unavailable instead of aborting the whole run.
+  const loadLedger = () => (ledgerPromise ??= readLedger(ledgerTopic).then(entries => ledgerAsOf(entries, asOf)))
   const rows = []
   const unverifiable = new Set()
 
   await check('hedera', 'Hedera rows rebuilt from the mirror node', async () => {
-    const lineage = createLineage(get)
+    const ledger = await loadLedger()
+    const lineage = createLineage(mirrorGet)
     for (const account of scope.hedera) {
-      const created = (await get(`/accounts/${account}?transactions=false`)).created_timestamp
-      const txs = (await pages(`/transactions?account.id=${account}&limit=100&order=asc&timestamp=gte:${created}`)).flatMap(p => p.transactions)
+      const created = (await mirrorGet(`/accounts/${account}?transactions=false`))?.created_timestamp
+      if (!created) throw new Error(`account ${account} not found on mirror node`)
+      const txs = (await mirrorPages(`/transactions?account.id=${account}&limit=100&order=asc&timestamp=gte:${created}`)).flatMap(p => p?.transactions ?? [])
       const rates = new Map()
       for (const t of txs) {
         const hour = Math.floor(Number(t.consensus_timestamp) / 3600)
-        if (!rates.has(hour)) rates.set(hour, usdPerHbar(await get(`/network/exchangerate?timestamp=${t.consensus_timestamp}`)))
+        if (!rates.has(hour)) rates.set(hour, usdPerHbar(await mirrorGet(`/network/exchangerate?timestamp=${t.consensus_timestamp}`)))
       }
       const exclude = new Set([...roots, ...scope.hedera])
       const toTrace = traceTargets({ agent: account, txs, ledger, exclude })
@@ -120,7 +147,6 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
       })
       rows.push(...books.rows.map(r => ({ ...r, chain: 'hedera:mainnet' })))
     }
-    const asOf = Date.parse(claim.at) / 1000
     const mine = rows.filter(r => r.chain === 'hedera:mainnet' && Number(r.time) <= asOf)
     const theirs = claim.rows.filter(r => r.chain === 'hedera:mainnet')
     const differ = differences(mine, theirs)
@@ -128,18 +154,18 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
   })
 
   await check('base', 'Base rows rebuilt from USDC transfer logs', async () => {
+    const ledger = await loadLedger()
     for (const address of scope.base) {
-      const transfers = await usdcTransfers(address, BASE_GENESIS_BLOCK, baseClient)
+      const transfers = await readUsdcTransfers(address, BASE_GENESIS_BLOCK, baseClient)
       rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }))
     }
-    const mine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= Date.parse(claim.at) / 1000)
+    const mine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= asOf)
     const theirs = claim.rows.filter(r => r.chain === 'eip155:8453')
     const differ = differences(mine, theirs)
     return { verdict: differ ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} USDC transfers on Base; ${differ ? `${differ} differ from the server` : 'they match the server'}` }
   })
 
   // The server's claim is cached; compare only what had happened when it was computed.
-  const asOf = Date.parse(claim.at) / 1000
   const inScope = rows.filter(r => Number(r.time) <= asOf)
   const sum = pred => inScope.filter(pred).reduce((a, r) => a + r.usd, 0)
   const totals = { revenueUsd: sum(r => r.kind === 'revenue'), costUsd: -sum(r => r.kind === 'cost') }

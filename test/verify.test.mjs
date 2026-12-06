@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { VERDICTS, compareCached, dishonestClaim } from '../src/browser/verify.mjs'
+import { VERDICTS, compareCached, dishonestClaim, ledgerAsOf, verifyAgent } from '../src/browser/verify.mjs'
 import { buildBooks } from '../src/books/books.mjs'
 import { booksOf } from '../src/books/fetch.mjs'
 import { fleetEvm, hederaAccounts } from '../src/config.mjs'
@@ -119,4 +119,43 @@ test('Hedera inference cost row from Rhizo matches identically between server bo
   await compareCached('scout', claim, { scope: server.scope, rows: browserRows, inScope: browserRows, totals: browserBooks.totals, unverifiable: new Set(), ensStatus: 'solvent' }, (id, s) => seen.set(id, s))
   assert.equal(seen.get('hedera').verdict, VERDICTS.ok)
   assert.equal(seen.get('totals').verdict, VERDICTS.ok)
+})
+
+test('ledgerAsOf excludes ledger entries written after claim.at so a mid-refresh sale causes no false mismatch', () => {
+  const entries = [
+    { type: 'sale', tx: '0.0.10571514@100.000000001', at: '100.500000000', sequence: 1 },
+    { type: 'sale', tx: '0.0.10571514@200.000000001', at: '200.000000000', sequence: 2 },
+    { type: 'sale', tx: '0.0.10571514@201.000000001', at: '201.000000001', sequence: 3 },
+    { type: 'malformed', sequence: 4 },
+  ]
+  const filtered = ledgerAsOf(entries, 200)
+  assert.deepEqual(filtered.map(e => e.sequence), [1, 2, 4])
+})
+
+test('verifyAgent handles null mirror account lookup and reports unavailable when ledgerOf fails', async () => {
+  const agent = hederaAccounts['agent-a']
+  const seen = new Map()
+  const claim = {
+    scope: { hedera: [agent], base: [] },
+    rows: [],
+    totals: { revenueUsd: 0, costUsd: 0, netUsd: 0 },
+    verdict: { status: 'unseeded', netUsd: 0, lossLimitUsd: null, seedUsd: null },
+    at: new Date(200 * 1000).toISOString(),
+  }
+  await verifyAgent(
+    'scout',
+    claim,
+    '0.0.10977861',
+    (id, state) => seen.set(id, state),
+    {
+      ownedAccounts: async (_c, _n, chainId) => (Number(chainId) === 295 ? [{ account: '0x0000000000000000000000000000000000000001', verified: true }, { account: '0x0000000000000000000000000000000000000002', verified: true }] : []),
+      get: async path => (path.includes('000001') ? null : { account: agent }),
+      ledgerOf: async () => { throw new Error('mirror 503') },
+      ens: { getEnsText: async () => 'solvent' },
+    },
+  )
+  assert.equal(seen.get('scope').verdict, VERDICTS.ok)
+  assert.equal(seen.get('hedera').verdict, VERDICTS.na)
+  assert.match(seen.get('hedera').detail, /mirror 503/)
+  assert.equal(seen.get('base').verdict, VERDICTS.na)
 })
