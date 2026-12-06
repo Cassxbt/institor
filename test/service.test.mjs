@@ -276,12 +276,14 @@ test('production routes advertise valid x402 Bazaar discovery metadata while can
   assert.equal(canaryReqd.extensions?.bazaar, undefined)
 })
 
-test('/api/books/:label stamps claim.at before booksOf runs', async () => {
+test('/api/books/:label stamps claim.at before booksOf runs and passes matching asOf', async () => {
   let finishedAt = 0
+  let receivedAsOf = null
   const app = createApp({
     readStatus: async () => 'solvent',
     facilitator: stubFacilitator(),
-    readBooks: async () => {
+    readBooks: async (_label, opts) => {
+      receivedAsOf = opts?.asOf
       await new Promise(r => setTimeout(r, 30))
       finishedAt = Date.now()
       return { scope: { hedera: [], base: [] }, rows: [], totals: { revenueUsd: 0, costUsd: 0, netUsd: 0 }, malformed: [] }
@@ -291,4 +293,5 @@ test('/api/books/:label stamps claim.at before booksOf runs', async () => {
   assert.equal(res.status, 200)
   const body = await res.json()
   assert.ok(Date.parse(body.at) < finishedAt, `claim.at (${body.at}) should precede booksOf completion (${new Date(finishedAt).toISOString()})`)
+  assert.equal(receivedAsOf, Date.parse(body.at) / 1000)
 })

@@ -60,10 +60,13 @@ export async function booksOf(label, {
   usdcTransfers: getBaseTransfers = usdcTransfers,
   roots = pinnedRoots(),
   evmRoots = pinnedEvm(),
+  asOf,
 } = {}) {
   const scope = await getScope(label)
   if (!scope.hedera.length) throw new Error(`${label}.${fleet.parent.name} lists no verified Hedera account`)
-  const ledger = await getLedger(label)
+  const bounded = Number.isFinite(asOf)
+  const rawLedger = await getLedger(label)
+  const ledger = bounded ? rawLedger.filter(e => e.at == null || Number(e.at) <= asOf) : rawLedger
   const rate = makeRate()
   const rows = []
   const malformed = []
@@ -71,7 +74,8 @@ export async function booksOf(label, {
 
   const exclude = new Set([...roots, ...scope.hedera])
   for (const account of scope.hedera) {
-    const txs = await getTxs(account)
+    const rawTxs = await getTxs(account)
+    const txs = bounded ? rawTxs.filter(t => Number(t.consensus_timestamp) <= asOf) : rawTxs
     const rates = new Map(await Promise.all(txs.map(async t => [t.consensus_timestamp, await rate(t.consensus_timestamp)])))
     // Trace only sale payers and outbound counterparties; unsolicited inbound senders can never be
     // revenue without a sale entry, so a sender flood triggers zero lineage lookups.
@@ -89,7 +93,8 @@ export async function booksOf(label, {
     malformed.push(...books.malformed)
   }
   for (const address of scope.base) {
-    const transfers = await getBaseTransfers(address, BASE_GENESIS_BLOCK)
+    const rawTransfers = await getBaseTransfers(address, BASE_GENESIS_BLOCK)
+    const transfers = bounded ? rawTransfers.filter(t => Number(t.time) <= asOf) : rawTransfers
     rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()), malformed }).map(r => ({ ...r, account: address })))
   }
   rows.sort((a, b) => Number(a.time) - Number(b.time))

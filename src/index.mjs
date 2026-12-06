@@ -332,9 +332,9 @@ export function createApp({
     const label = c.req.param('label')
     if (!labels.has(label)) return c.json({ error: 'unknown agent' }, 404)
     return json(c, await publicCache(`books:${label}`, async () => {
-      // Stamp before reading chains so /proof filters both rows and ledger entries at or before the snapshot start.
+      // Stamp and enforce asOf on both server and browser so mid-refresh writes never cause a snapshot mismatch.
       const at = new Date().toISOString()
-      const books = await readBooks(label)
+      const books = await readBooks(label, { asOf: Date.parse(at) / 1000 })
       return { ...books, ...(testLabels.has(label) && { test: true }), verdict: evaluate(books, accounts[fleet.parent.key], fleetEvm.parent), at }
     }))
   })

@@ -65,6 +65,18 @@ function differences(mine, theirs) {
   return [...counts.values()].reduce((a, n) => a + Math.abs(n), 0)
 }
 const usd = x => `${x < 0 ? "−" : ""}$${Math.abs(x).toFixed(6)}`
+const solvencyDetail = (v, claimedStatus) =>
+  v.seedUsd != null && v.lossLimitUsd != null
+    ? `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claimedStatus}.`
+    : `${v.status}: net ${usd(v.netUsd)} (unseeded). Server says ${claimedStatus}.`
+
+function ensGateResult(ensStatus, claimedStatus) {
+  const shutDown = claimedStatus === 'insolvent'
+  if (shutDown && ensStatus === 'insolvent') {
+    return { verdict: VERDICTS.ok, detail: 'ENS says "insolvent", matching the insolvent verdict; the service refuses to sell.' }
+  }
+  return { verdict: !shutDown && ensStatus === 'solvent' ? VERDICTS.ok : VERDICTS.reported, detail: `ENS says "${ensStatus}". The service refuses to sell unless it reads "solvent".` }
+}
 
 // onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
 export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {}) {
@@ -120,13 +132,14 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {})
   const rows = []
   const unverifiable = new Set()
 
-  await check('hedera', 'Hedera rows rebuilt from the mirror node', async () => {
+  const hederaVerdict = await check('hedera', 'Hedera rows rebuilt from the mirror node', async () => {
     const ledger = await loadLedger()
     const lineage = createLineage(mirrorGet)
     for (const account of scope.hedera) {
       const created = (await mirrorGet(`/accounts/${account}?transactions=false`))?.created_timestamp
       if (!created) throw new Error(`account ${account} not found on mirror node`)
-      const txs = (await mirrorPages(`/transactions?account.id=${account}&limit=100&order=asc&timestamp=gte:${created}`)).flatMap(p => p?.transactions ?? [])
+      const rawTxs = (await mirrorPages(`/transactions?account.id=${account}&limit=100&order=asc&timestamp=gte:${created}`)).flatMap(p => p?.transactions ?? [])
+      const txs = rawTxs.filter(t => Number(t.consensus_timestamp) <= asOf)
       const rates = new Map()
       for (const t of txs) {
         const hour = Math.floor(Number(t.consensus_timestamp) / 3600)
@@ -153,11 +166,13 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {})
     return { verdict: differ ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} rows from ${scope.hedera.join(', ')}; ${differ ? `${differ} differ from the server` : 'every row matches the server, duplicates included'}` }
   })
 
-  await check('base', 'Base rows rebuilt from USDC transfer logs', async () => {
-    const ledger = await loadLedger()
-    for (const address of scope.base) {
-      const transfers = await readUsdcTransfers(address, BASE_GENESIS_BLOCK, baseClient)
-      rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }))
+  const baseVerdict = await check('base', 'Base rows rebuilt from USDC transfer logs', async () => {
+    if (scope.base.length) {
+      const ledger = await loadLedger()
+      for (const address of scope.base) {
+        const transfers = (await readUsdcTransfers(address, BASE_GENESIS_BLOCK, baseClient)).filter(t => Number(t.time) <= asOf)
+        rows.push(...baseRows({ address, transfers, ledger, isRelated: a => evmRoots.has(a.toLowerCase()) }))
+      }
     }
     const mine = rows.filter(r => r.chain === 'eip155:8453' && Number(r.time) <= asOf)
     const theirs = claim.rows.filter(r => r.chain === 'eip155:8453')
@@ -165,6 +180,7 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {})
     return { verdict: differ ? VERDICTS.bad : VERDICTS.ok, detail: `${mine.length} USDC transfers on Base; ${differ ? `${differ} differ from the server` : 'they match the server'}` }
   })
 
+  const chainsUnavailable = hederaVerdict === VERDICTS.na || baseVerdict === VERDICTS.na
   // The server's claim is cached; compare only what had happened when it was computed.
   const inScope = rows.filter(r => Number(r.time) <= asOf)
   const sum = pred => inScope.filter(pred).reduce((a, r) => a + r.usd, 0)
@@ -172,17 +188,20 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {})
   totals.netUsd = totals.revenueUsd - totals.costUsd
 
   await check('totals', 'Revenue, cost and net income', async () => {
+    if (chainsUnavailable) return { verdict: VERDICTS.na, detail: 'could not verify totals because chain data was unavailable' }
     const same = close(totals.revenueUsd, claim.totals.revenueUsd) && close(totals.costUsd, claim.totals.costUsd) && close(totals.netUsd, claim.totals.netUsd)
     return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `this browser: revenue ${usd(totals.revenueUsd)}, cost ${usd(totals.costUsd)}, net ${usd(totals.netUsd)}. Server: revenue ${usd(claim.totals.revenueUsd)}, cost ${usd(claim.totals.costUsd)}, net ${usd(claim.totals.netUsd)}` }
   })
 
   await check('solvency', 'Solvency verdict under the loss limit', async () => {
+    if (chainsUnavailable) return { verdict: VERDICTS.na, detail: 'could not verify solvency because chain data was unavailable' }
     const v = evaluate({ rows: inScope, totals }, hederaAccounts.parent, fleetEvm.parent)
     const same = v.status === claim.verdict.status && close(v.netUsd, claim.verdict.netUsd ?? v.netUsd) && close(v.lossLimitUsd ?? 0, claim.verdict.lossLimitUsd ?? 0) && close(v.seedUsd ?? 0, claim.verdict.seedUsd ?? 0)
-    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.` }
+    return { verdict: same ? VERDICTS.ok : VERDICTS.bad, detail: solvencyDetail(v, claim.verdict.status) }
   })
 
   await check('lineage', 'Payers whose funding could not be read', async () => {
+    if (hederaVerdict === VERDICTS.na) return { verdict: VERDICTS.na, detail: 'could not trace payers because Hedera data was unavailable' }
     if (!unverifiable.size) return { verdict: VERDICTS.ok, detail: 'every sale payer and outbound counterparty was traced to a verdict in this browser' }
     return { verdict: VERDICTS.reported, detail: `${[...unverifiable].join(', ')}: funding window not readable within the page budget; their payments are excluded from revenue` }
   })
@@ -190,10 +209,10 @@ export async function verifyAgent(label, claim, ledgerTopic, onCheck, deps = {})
   let ensStatus = null
   await check('ens-gate', `${name} is allowed to sell (agent-status on ENS)`, async () => {
     ensStatus = await ens.getEnsText({ name: normalize(name), key: 'agent-status' })
-    return { verdict: ensStatus === 'solvent' ? VERDICTS.ok : VERDICTS.reported, detail: `ENS says "${ensStatus}". The service refuses to sell unless it reads "solvent".` }
+    return ensGateResult(ensStatus, claim.verdict.status)
   })
 
-  return { scope, rows, inScope, totals, unverifiable, ensStatus }
+  return chainsUnavailable ? null : { scope, rows, inScope, totals, unverifiable, ensStatus }
 }
 
 // Builds a tampered claim by inflating revenue and net income, then recomputing the solvency verdict
@@ -245,7 +264,7 @@ export async function compareCached(label, claim, cached, onCheck) {
   onCheck('solvency', {
     title: 'Solvency verdict under the loss limit',
     verdict: sameSolvency ? VERDICTS.ok : VERDICTS.bad,
-    detail: `${v.status}: net ${usd(v.netUsd)} against a loss limit of ${usd(v.lossLimitUsd)} (10% of ${usd(v.seedUsd)} seed). Server says ${claim.verdict.status}.`,
+    detail: solvencyDetail(v, claim.verdict.status),
   })
 
   onCheck('lineage', {
@@ -258,8 +277,7 @@ export async function compareCached(label, claim, cached, onCheck) {
 
   onCheck('ens-gate', {
     title: `${name} is allowed to sell (agent-status on ENS)`,
-    verdict: ensStatus === 'solvent' ? VERDICTS.ok : VERDICTS.reported,
-    detail: `ENS says "${ensStatus}". The service refuses to sell unless it reads "solvent".`,
+    ...ensGateResult(ensStatus, claim.verdict.status),
   })
 }
 
