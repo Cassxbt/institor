@@ -255,9 +255,11 @@ export function createApp({
   for (const [path, s] of Object.entries(services)) {
     app.use(path, async (c, next) => {
       const name = ensName(agentOf(s))
+      const paying = Boolean(c.req.header('payment-signature') || c.req.header('x-payment'))
       let status
       try {
-        status = await statusCache(name, () => readStatus(name))
+        // Unpaid probes use the 60s cache; paid requests always read ENS live so a shutdown takes effect immediately.
+        status = await (paying ? readStatus(name) : statusCache(name, () => readStatus(name)))
       } catch {
         return c.json({ error: `could not read ${name} on ENS; not selling until it can` }, 503)
       }

@@ -168,3 +168,32 @@ test('censor service description describes funding links without claiming earned
   const censor = services.find(s => s.id === 'censor.check')
   assert.equal(censor.description, 'Funding-link check for a Hedera account: which recent payers were funded by the account itself or its funders, which show no funding link, and which could not be traced. It cannot tell a sale from a gift.')
 })
+
+test('paid request carrying payment-signature skips the ENS status cache and returns 410 after shutdown', async () => {
+  let liveStatus = 'solvent'
+  let settled = false
+  const fac = stubFacilitator()
+  const origSettle = fac.settle
+  fac.settle = async (...args) => {
+    settled = true
+    return origSettle(...args)
+  }
+  const app = createApp({
+    readStatus: async () => liveStatus,
+    facilitator: fac,
+    runService: async () => ({ ok: true }),
+    writeLedger: async () => {},
+  })
+
+  // Unpaid challenge populates the 60s cache with 'solvent'.
+  const challenge = await app.fetch(new Request('http://localhost/scout/read'))
+  assert.equal(challenge.status, 402)
+  const reqd = JSON.parse(Buffer.from(challenge.headers.get('payment-required'), 'base64').toString())
+  const sig = Buffer.from(JSON.stringify({ x402Version: 2, resource: reqd.resource, accepted: reqd.accepts[0], payload: { transaction: 'dGVzdA==' } })).toString('base64')
+
+  // ENS flips to insolvent while the cache is still warm.
+  liveStatus = 'insolvent'
+  const paid = await app.fetch(new Request('http://localhost/scout/read', { headers: { 'payment-signature': sig } }))
+  assert.equal(paid.status, 410)
+  assert.equal(settled, false)
+})
