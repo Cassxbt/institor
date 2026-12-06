@@ -139,3 +139,11 @@ test('free market preview returns only raw prices, block and timestamp without v
   assert.equal('divergenceBps' in body, false)
   assert.equal('note' in body, false)
 })
+
+test('censor service description describes funding links without claiming earned revenue', async () => {
+  const app = createApp({ readStatus: async () => 'solvent', facilitator: stubFacilitator() })
+  const res = await app.fetch(new Request('http://localhost/api'))
+  const { services } = await res.json()
+  const censor = services.find(s => s.id === 'censor.check')
+  assert.equal(censor.description, 'Funding-link check for a Hedera account: which recent payers were funded by the account itself or its funders, which show no funding link, and which could not be traced. It cannot tell a sale from a gift.')
+})

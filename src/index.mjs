@@ -70,7 +70,7 @@ export const services = {
     id: 'censor.check',
     agent: 'agent-b',
     tinybars: '50000000',
-    description: "Arm's-length revenue check for a Hedera account: which inbound payers are external and which trace back to the account's own funding.",
+    description: 'Funding-link check for a Hedera account: which recent payers were funded by the account itself or its funders, which show no funding link, and which could not be traced. It cannot tell a sale from a gift.',
     async validate(c) {
       const account = c.req.query('account') ?? ''
       if (!ACCOUNT_ID.test(account)) return c.json({ error: 'pass ?account=0.0.<number>' }, 400)
