@@ -9,10 +9,11 @@ import { dnsName, setAddressCall, setDataCall } from '../src/ens/profile.mjs'
 import { paymentPreference } from '../src/ens/interop.mjs'
 import { readData } from '../src/ens/read.mjs'
 import { services } from '../src/index.mjs'
+import { withEnsV2 } from '../src/ens/resolve.mjs'
 
 const send = process.argv.includes('--send')
 const parent = account(fleet.parent.key)
-const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+const client = withEnsV2(createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) }))
 const wallet = createWalletClient({ chain: sepolia, transport: http(SEPOLIA_RPC), account: parent })
 const hbarOnHedera = paymentPreference([[chains.hedera]])
 

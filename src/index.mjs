@@ -19,6 +19,7 @@ import { read as scoutRead } from './products/scout.mjs'
 import { booksOf } from './books/fetch.mjs'
 import { evaluate } from './solvency.mjs'
 import { readAgent } from './ens/read.mjs'
+import { withEnsV2 } from './ens/resolve.mjs'
 
 const FACILITATOR = 'https://api.blocky402.com'
 const NETWORK = 'hedera:mainnet'
@@ -26,7 +27,7 @@ const ACCOUNT_ID = /^0\.0\.[1-9]\d{0,9}$/
 const MINUTE = 60 * 1000
 
 const lineage = createLineage(get)
-const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 3000, retryCount: 1 }) })
+const ens = withEnsV2(createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC, { timeout: 3000, retryCount: 1 }) }))
 const NOTE_TIMEOUT_MS = 25_000
 
 // Small TTL caches, so repeat or unpaid requests cannot turn into unbounded upstream traffic.

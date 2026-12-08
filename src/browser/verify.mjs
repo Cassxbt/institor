@@ -10,6 +10,7 @@ import { baseRows, usdcTransfers, BASE_RPC } from '../books/base.mjs'
 import { createLineage } from '../books/lineage.mjs'
 import { ownedAccounts } from '../ens/read.mjs'
 import { evaluate } from '../solvency.mjs'
+import { withEnsV2 } from '../ens/resolve.mjs'
 
 export const VERDICTS = { ok: 'recomputed', bad: 'mismatch', na: 'unavailable', reported: 'reported, not verified here' }
 
@@ -63,7 +64,7 @@ const usd = x => `${x < 0 ? "−" : ""}$${Math.abs(x).toFixed(6)}`
 
 // onCheck(id, { title, verdict, detail }) is called as each check starts and finishes.
 export async function verifyAgent(label, claim, ledgerTopic, onCheck) {
-  const ens = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+  const ens = withEnsV2(createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) }))
   const baseClient = createPublicClient({ chain: base, transport: http(BASE_RPC) })
   const name = `${label}.${fleet.parent.name}`
   const check = async (id, title, fn) => {

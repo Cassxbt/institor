@@ -14,12 +14,13 @@ import { evaluate } from '../src/solvency.mjs'
 import { resolverAbi, ROLE_SET_TEXT } from '../src/ens/abi.mjs'
 import { dnsName } from '../src/ens/profile.mjs'
 import { transferUsdc, usdcBalance } from '../src/base-transfer.mjs'
+import { withEnsV2 } from '../src/ens/resolve.mjs'
 
 const execute = process.argv.includes('--execute')
 const parentLedger = { key: fleet.parent.key, label: 'parent' }
 const ENDPOINT_KEYS = ['agent-endpoint[x402]', 'agent-endpoint[web]']
 const HEDERA_FEE_RESERVE = new Hbar(0.01)
-const sepoliaClient = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+const sepoliaClient = withEnsV2(createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) }))
 const usd = x => (typeof x === 'number' ? x.toFixed(6) : 'n/a')
 
 // Moves everything the agent still holds to the parent. Safe to repeat: it only moves what is there.

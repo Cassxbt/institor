@@ -4,8 +4,9 @@ import { SEPOLIA_RPC, fleet, account } from '../src/config.mjs'
 import { resolverAbi } from '../src/ens/abi.mjs'
 import { dnsName } from '../src/ens/profile.mjs'
 import { readAgent } from '../src/ens/read.mjs'
+import { withEnsV2 } from '../src/ens/resolve.mjs'
 
-const client = createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) })
+const client = withEnsV2(createPublicClient({ chain: sepolia, transport: http(SEPOLIA_RPC) }))
 console.log('institor.eth ->', await client.getEnsAddress({ name: 'institor.eth' }), '|', await client.getEnsText({ name: 'institor.eth', key: 'alias' }))
 
 for (const agent of fleet.agents) {

@@ -1,8 +1,8 @@
-import { createPublicClient, decodeFunctionResult, encodeFunctionData, http, namehash, parseAbi, sliceHex, hexToNumber, size } from 'viem'
-import { normalize, packetToBytes } from 'viem/ens'
-import { toHex } from 'viem'
+import { createPublicClient, http, namehash, sliceHex, hexToNumber, size } from 'viem'
+import { normalize } from 'viem/ens'
 import { chains } from '../config.mjs'
 import { accountsKey, decodeAccounts, proofKey, verifyConsent } from './ownedAccounts.mjs'
+import { resolveRecord } from './resolve.mjs'
 
 // ENSIP-28: an account with code must be verified through ERC-1271, so check code on the account's own chain.
 const RPC = { 295: 'https://mainnet.hashio.io/api', 8453: 'https://mainnet.base.org' }
@@ -12,15 +12,8 @@ export async function hasCode(chainId, account) {
   return Boolean(code && code !== '0x')
 }
 
-const UNIVERSAL_RESOLVER = '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe'
-const urAbi = parseAbi(['function resolve(bytes name, bytes data) view returns (bytes, address)'])
-const profileAbi = parseAbi(['function data(bytes32 node, string key) view returns (bytes)'])
-
 export async function readData(client, name, key) {
-  const node = namehash(normalize(name))
-  const call = encodeFunctionData({ abi: profileAbi, functionName: 'data', args: [node, key] })
-  const [result] = await client.readContract({ address: UNIVERSAL_RESOLVER, abi: urAbi, functionName: 'resolve', args: [toHex(packetToBytes(normalize(name))), call] })
-  return decodeFunctionResult({ abi: profileAbi, functionName: 'data', data: result })
+  return (await resolveRecord(client, name, 'data', [key])) ?? '0x'
 }
 
 // ENSIP-31: the whole record is ignored if any entry is malformed. Entries for non-EVM chains
