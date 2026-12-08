@@ -80,6 +80,8 @@ flowchart LR
 - **ENSIP-28:** the agent's Hedera and Base accounts, each with an EIP-712 consent signature; the books take their scope from this record and verify each signature first.
 - **ENSIP-31:** payment preference as ERC-7930: HBAR on Hedera.
 
+**ENS resolution (Dec 7).** Sepolia's Universal Resolver stopped finding names in the ENSv2 test registry, which took our ENS reads down for about 15 hours. The records were never affected. We now resolve through the ENSv2 registry directly ([`src/ens/resolve.mjs`](src/ens/resolve.mjs)): walk it from `.eth`, then call the name's resolver with `resolve(name, data)`.
+
 ## What is real
 
 | Piece | Status |
